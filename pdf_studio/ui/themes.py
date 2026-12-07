@@ -1,0 +1,202 @@
+"""Theme palette, typography, tooltips, and custom cursor resolver for PDF Studio."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import tempfile
+import tkinter as tk
+import tkinter.font as tkfont
+from typing import Dict, Optional, Tuple
+
+import customtkinter as ctk
+
+logger = logging.getLogger("pdf_studio.themes")
+
+COLORS: Dict[str, str] = {
+    "bg": "#1a1a2e",
+    "panel": "#16213e",
+    "surface": "#1f2a48",
+    "accent": "#0f3460",
+    "accent_hover": "#194a85",
+    "highlight": "#e94560",
+    "highlight_hover": "#ff5a75",
+    "text_primary": "#eaeaea",
+    "text_secondary": "#a0a0b0",
+    "text_disabled": "#5a5a70",
+    "border": "#263354",
+    "divider": "#2c3a5e",
+    "success": "#4caf50",
+    "warning": "#ffb74d",
+    "danger": "#ef5350",
+    "btn_hover": "#23345c",
+    "btn_disabled": "#1b243d",
+}
+
+_FONT_FAMILY_CACHE: Optional[str] = None
+_CURSOR_DIR_CACHE: Optional[str] = None
+
+
+def get_primary_font() -> str:
+    """Return 'Inter' if installed, else 'Segoe UI'."""
+    global _FONT_FAMILY_CACHE
+    if _FONT_FAMILY_CACHE is not None:
+        return _FONT_FAMILY_CACHE
+    try:
+        families = set(tkfont.families())
+        _FONT_FAMILY_CACHE = "Inter" if "Inter" in families else "Segoe UI"
+    except Exception:
+        _FONT_FAMILY_CACHE = "Segoe UI"
+    return _FONT_FAMILY_CACHE
+
+
+def font_body(bold: bool = False) -> Tuple[str, int, str] | Tuple[str, int]:
+    fam = get_primary_font()
+    return (fam, 11, "bold") if bold else (fam, 11)
+
+
+def font_label(bold: bool = False) -> Tuple[str, int, str] | Tuple[str, int]:
+    fam = get_primary_font()
+    return (fam, 13, "bold") if bold else (fam, 13)
+
+
+def font_heading(bold: bool = True) -> Tuple[str, int, str] | Tuple[str, int]:
+    fam = get_primary_font()
+    return (fam, 16, "bold") if bold else (fam, 16)
+
+
+def _get_spaceless_cursor_path(cur_filename: str) -> Optional[str]:
+    """Return a Tcl-safe cursor spec '@path' with no spaces, copying to temp if needed."""
+    global _CURSOR_DIR_CACHE
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    src = os.path.join(base_dir, "assets", "icons", cur_filename)
+    if not os.path.isfile(src):
+        return None
+
+    rel = os.path.relpath(src).replace("\\", "/")
+    if " " not in rel and not rel.startswith(".."):
+        return f"@{rel}"
+
+    if _CURSOR_DIR_CACHE is None:
+        tmp_dir = os.path.join(tempfile.gettempdir(), "pdf_studio_cursors")
+        os.makedirs(tmp_dir, exist_ok=True)
+        _CURSOR_DIR_CACHE = tmp_dir
+
+    dst = os.path.join(_CURSOR_DIR_CACHE, cur_filename)
+    if not os.path.exists(dst):
+        try:
+            shutil.copy2(src, dst)
+        except Exception:
+            return None
+
+    dst_posix = dst.replace("\\", "/")
+    if " " not in dst_posix:
+        return f"@{dst_posix}"
+    return None
+
+
+def resolve_tool_cursor(tool_name: str, canvas: Optional[tk.Canvas] = None) -> str:
+    """Resolve safe Tk cursor spec for a tool ('pen', 'highlighter', 'eraser', 'text', 'shape', etc.)."""
+    builtin_fallbacks = {
+        "arrow": "arrow",
+        "pan": "arrow",
+        "select": "xterm",
+        "text": "xterm",
+        "shape": "crosshair",
+        "sticky": "hand2",
+        "image": "hand2",
+        "pen": "pencil",
+        "highlighter": "spraycan",
+        "eraser": "dotbox",
+    }
+    cur_file_map = {
+        "pen": "pen.cur",
+        "highlighter": "highlighter.cur",
+        "eraser": "eraser.cur",
+    }
+
+    if tool_name in cur_file_map:
+        spec = _get_spaceless_cursor_path(cur_file_map[tool_name])
+        if spec:
+            if canvas is not None:
+                try:
+                    canvas.configure(cursor=spec)
+                    return spec
+                except Exception:
+                    pass
+            else:
+                return spec
+
+    return builtin_fallbacks.get(tool_name, "arrow")
+
+
+def apply_global_theme() -> None:
+    """Apply global CustomTkinter dark appearance mode."""
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("blue")
+
+
+class CTkTooltip:
+    """Lightweight hover tooltip for any CTk or Tk widget."""
+
+    def __init__(self, widget: tk.Widget, text: str, delay_ms: int = 420) -> None:
+        self.widget = widget
+        self.text = text
+        self.delay_ms = delay_ms
+        self._after_id: Optional[str] = None
+        self._tip: Optional[tk.Toplevel] = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+
+    def set_text(self, text: str) -> None:
+        self.text = text
+
+    def _schedule(self, _event=None) -> None:
+        self._cancel()
+        self._after_id = self.widget.after(self.delay_ms, self._show)
+
+    def _cancel(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.widget.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _show(self) -> None:
+        if self._tip is not None or not self.text:
+            return
+        try:
+            if not self.widget.winfo_exists():
+                return
+            x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 6
+            tip = tk.Toplevel(self.widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_attributes("-topmost", True)
+            tip.configure(bg=COLORS["border"])
+            lbl = tk.Label(
+                tip,
+                text=self.text,
+                bg=COLORS["panel"],
+                fg=COLORS["text_primary"],
+                font=font_body(),
+                padx=8,
+                pady=4,
+            )
+            lbl.pack(padx=1, pady=1)
+            tip.wm_geometry(f"+{x}+{y}")
+            self._tip = tip
+        except Exception:
+            self._tip = None
+
+    def _hide(self, _event=None) -> None:
+        self._cancel()
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except Exception:
+                pass
+            self._tip = None

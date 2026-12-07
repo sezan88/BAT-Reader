@@ -1,0 +1,1411 @@
+"""Interactive PDF reader & annotation canvas with 60fps scroll, search, translation, and tools."""
+
+from __future__ import annotations
+
+import io
+import logging
+import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import customtkinter as ctk
+from PIL import Image, ImageDraw, ImageTk
+
+from core.annotations import (
+    AnyAnnotation,
+    HighlightAnnot,
+    ImageAnnot,
+    PenStrokeAnnot,
+    ShapeAnnot,
+    StickyNoteAnnot,
+    TextBoxAnnot,
+    hex_to_rgba_int,
+    smooth_bezier_points,
+)
+from core.pdf_engine import PDFDocumentWrapper
+from ui.themes import COLORS, resolve_tool_cursor, font_body, font_label
+from ui.toolbar import ToolState
+
+logger = logging.getLogger("pdf_studio.reader_panel")
+
+
+class ReaderPanel(ctk.CTkFrame):
+    """Single PDF viewing & editing canvas with search bar and Bengali translation panel."""
+
+    def __init__(
+        self,
+        master: tk.Widget,
+        tool_state: ToolState,
+        on_page_changed: Optional[Callable[[int], None]] = None,
+        on_zoom_changed: Optional[Callable[[float], None]] = None,
+        on_annotations_changed: Optional[Callable[[], None]] = None,
+        on_ai_summarize: Optional[Callable[[str, bool], None]] = None,
+        on_export_page_image: Optional[Callable[[int], None]] = None,
+        on_focus_gained: Optional[Callable[["ReaderPanel"], None]] = None,
+    ) -> None:
+        super().__init__(master, fg_color=COLORS["bg"], corner_radius=0)
+        self.tool_state = tool_state
+        self.on_page_changed = on_page_changed
+        self.on_zoom_changed = on_zoom_changed
+        self.on_annotations_changed = on_annotations_changed
+        self.on_ai_summarize = on_ai_summarize
+        self.on_export_page_image = on_export_page_image
+        self.on_focus_gained = on_focus_gained
+
+        self.doc: Optional[PDFDocumentWrapper] = None
+        self.current_page: int = 0
+        self.zoom: float = 1.0
+        self.reading_mode: str = "dark"
+        self.split_flip_enabled: bool = False
+
+        self._render_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="PDFRender")
+        self._render_gen: int = 0
+        self._base_pil: Optional[Image.Image] = None
+        self._page_photo: Optional[ImageTk.PhotoImage] = None
+        self._overlay_photo: Optional[ImageTk.PhotoImage] = None
+        self._embedded_photos: List[ImageTk.PhotoImage] = []
+        self._page_ox: float = 20.0
+        self._page_oy: float = 20.0
+        self._page_w_px: int = 0
+        self._page_h_px: int = 0
+
+        # Selection / Search / TTS highlight state
+        self._word_boxes: List[Tuple[float, float, float, float, str]] = []
+        self._selected_word_rects: List[Tuple[float, float, float, float]] = []
+        self._selected_text: str = ""
+        self._search_matches: List[Tuple[int, Tuple[float, float, float, float]]] = []
+        self._search_index: int = -1
+        self._tts_rects: List[Tuple[float, float, float, float]] = []
+
+        # Interactive drawing / manipulation state
+        self._drag_mode: Optional[str] = None
+        self._drag_start_pdf: Tuple[float, float] = (0.0, 0.0)
+        self._drag_start_canvas: Tuple[float, float] = (0.0, 0.0)
+        self._temp_canvas_item: Optional[int] = None
+        self._pen_points_pdf: List[Tuple[float, float]] = []
+        self._eraser_dirty: bool = False
+        self._selected_annot_id: Optional[str] = None
+        self._resize_corner: Optional[str] = None
+        self._orig_bbox: Tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+        self._inline_editor_win: Optional[int] = None
+        self._inline_widget: Optional[tk.Widget] = None
+
+        self._flip_animating: bool = False
+        self._flip_photo: Optional[ImageTk.PhotoImage] = None
+
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        # 1. Collapsible Search Bar (hidden by default)
+        self.search_bar = ctk.CTkFrame(
+            self, fg_color=COLORS["panel"], height=38, corner_radius=0
+        )
+        self.search_entry = ctk.CTkEntry(
+            self.search_bar,
+            placeholder_text="Search in PDF...",
+            width=240,
+            height=26,
+            font=font_body(),
+            fg_color=COLORS["surface"],
+            border_color=COLORS["border"],
+        )
+        self.search_entry.pack(side="left", padx=(10, 6), pady=6)
+        self.search_entry.bind("<KeyRelease>", lambda _e: self._run_search())
+        self.search_entry.bind("<Return>", lambda _e: self.next_search_match())
+        self.search_entry.bind("<Shift-Return>", lambda _e: self.prev_search_match())
+        self.search_entry.bind("<Escape>", lambda _e: self.hide_search())
+
+        self.search_count_lbl = ctk.CTkLabel(
+            self.search_bar,
+            text="0 of 0",
+            width=72,
+            font=font_body(),
+            text_color=COLORS["text_secondary"],
+        )
+        self.search_count_lbl.pack(side="left", padx=4)
+
+        ctk.CTkButton(
+            self.search_bar, text="▲", width=28, height=24, fg_color=COLORS["surface"],
+            command=self.prev_search_match,
+        ).pack(side="left", padx=2)
+        ctk.CTkButton(
+            self.search_bar, text="▼", width=28, height=24, fg_color=COLORS["surface"],
+            command=self.next_search_match,
+        ).pack(side="left", padx=2)
+        ctk.CTkButton(
+            self.search_bar, text="✕", width=28, height=24, fg_color="transparent",
+            hover_color=COLORS["btn_hover"], command=self.hide_search,
+        ).pack(side="right", padx=8)
+
+        # 2. Canvas + Scrollbars Container
+        self.canvas_wrap = ctk.CTkFrame(self, fg_color=COLORS["bg"], corner_radius=0)
+        self.canvas_wrap.pack(fill="both", expand=True)
+        self.canvas_wrap.grid_rowconfigure(0, weight=1)
+        self.canvas_wrap.grid_columnconfigure(0, weight=1)
+
+        self.canvas = tk.Canvas(
+            self.canvas_wrap,
+            bg=COLORS["bg"],
+            highlightthickness=0,
+            bd=0,
+        )
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+
+        self.v_scroll = ctk.CTkScrollbar(
+            self.canvas_wrap,
+            orientation="vertical",
+            command=self.canvas.yview,
+            fg_color=COLORS["bg"],
+            button_color=COLORS["surface"],
+            button_hover_color=COLORS["accent"],
+        )
+        self.v_scroll.grid(row=0, column=1, sticky="ns")
+
+        self.h_scroll = ctk.CTkScrollbar(
+            self.canvas_wrap,
+            orientation="horizontal",
+            command=self.canvas.xview,
+            fg_color=COLORS["bg"],
+            button_color=COLORS["surface"],
+            button_hover_color=COLORS["accent"],
+        )
+        self.h_scroll.grid(row=1, column=0, sticky="ew")
+
+        self.canvas.configure(
+            yscrollcommand=self.v_scroll.set,
+            xscrollcommand=self.h_scroll.set,
+        )
+
+        # Canvas event bindings
+        self.canvas.bind("<Configure>", self._on_canvas_configure)
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel)
+        self.canvas.bind("<Control-MouseWheel>", self._on_ctrl_mousewheel)
+        self.canvas.bind("<Button-1>", self._on_mouse_down)
+        self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
+        self.canvas.bind("<Double-Button-1>", self._on_double_click)
+        self.canvas.bind("<Button-3>", self._on_right_click)
+        self.canvas.bind("<KeyPress-Delete>", lambda _e: self.delete_selected_annotation())
+
+        # Context menu
+        self._ctx_menu = tk.Menu(
+            self,
+            tearoff=0,
+            bg=COLORS["panel"],
+            fg=COLORS["text_primary"],
+            activebackground=COLORS["accent"],
+            activeforeground=COLORS["text_primary"],
+            font=font_body(),
+        )
+
+        # 3. Collapsible Bengali Translation Panel below PDF
+        self.translate_panel = ctk.CTkFrame(
+            self, fg_color=COLORS["panel"], height=190, corner_radius=0
+        )
+        t_head = ctk.CTkFrame(self.translate_panel, fg_color=COLORS["surface"], height=30)
+        t_head.pack(fill="x")
+        t_head.pack_propagate(False)
+        ctk.CTkLabel(
+            t_head,
+            text="Bengali Translation (বাংলা অনুবাদ)",
+            font=font_label(bold=True),
+            text_color=COLORS["text_primary"],
+        ).pack(side="left", padx=10)
+        ctk.CTkButton(
+            t_head,
+            text="✕",
+            width=26,
+            height=22,
+            fg_color="transparent",
+            hover_color=COLORS["btn_hover"],
+            command=self.hide_translation,
+        ).pack(side="right", padx=6)
+        ctk.CTkButton(
+            t_head,
+            text="Copy",
+            width=50,
+            height=22,
+            fg_color=COLORS["accent"],
+            font=font_body(),
+            command=self._copy_translation,
+        ).pack(side="right", padx=4)
+
+        self.translate_box = ctk.CTkTextbox(
+            self.translate_panel,
+            font=("Nirmala UI", 12),
+            fg_color=COLORS["bg"],
+            text_color=COLORS["text_primary"],
+            wrap="word",
+        )
+        self.translate_box.pack(fill="both", expand=True, padx=8, pady=6)
+
+        self.apply_cursor()
+
+    # ------------------------------------------------------------------
+    # Public Document / Navigation / Zoom Controls
+    # ------------------------------------------------------------------
+    def set_document(
+        self,
+        doc: Optional[PDFDocumentWrapper],
+        page_num: int = 0,
+        zoom: float = 1.0,
+        reading_mode: str = "dark",
+    ) -> None:
+        self._close_inline_editor(commit=False)
+        self.doc = doc
+        self.current_page = max(0, min(page_num, (doc.page_count - 1) if doc else 0))
+        self.zoom = max(0.5, min(4.0, zoom))
+        self.reading_mode = reading_mode
+        self.canvas.configure(bg="#141526" if reading_mode == "dark" else COLORS["bg"])
+        self._selected_annot_id = None
+        self._selected_word_rects.clear()
+        self._selected_text = ""
+        self._search_matches.clear()
+        self._tts_rects.clear()
+        self._word_boxes = []
+        if doc is None:
+            self.canvas.delete("all")
+            return
+        self.request_render()
+
+    def goto_page(self, page_num: int) -> None:
+        if self.doc is None:
+            return
+        target = max(0, min(page_num, self.doc.page_count - 1))
+        if target == self.current_page and self._base_pil is not None:
+            return
+
+        old_img = self._base_pil
+        direction = 1 if target >= self.current_page else -1
+        self._close_inline_editor(commit=True)
+        self.current_page = target
+        self._selected_annot_id = None
+        self._selected_word_rects.clear()
+        self._selected_text = ""
+        self._tts_rects.clear()
+        self._word_boxes = []
+        self.canvas.yview_moveto(0.0)
+
+        if self.split_flip_enabled and old_img is not None:
+            self._render_with_page_flip(old_img, direction)
+        else:
+            self.request_render()
+
+        if self.on_page_changed:
+            self.on_page_changed(self.current_page)
+
+    def next_page(self) -> None:
+        if self.doc and self.current_page < self.doc.page_count - 1:
+            self.goto_page(self.current_page + 1)
+
+    def prev_page(self) -> None:
+        if self.doc and self.current_page > 0:
+            self.goto_page(self.current_page - 1)
+
+    def set_zoom(self, new_zoom: float, smooth: bool = False) -> None:
+        clamped = round(max(0.5, min(4.0, new_zoom)), 2)
+        if abs(clamped - self.zoom) < 0.005:
+            return
+        if not smooth:
+            self.zoom = clamped
+            self.request_render()
+            if self.on_zoom_changed:
+                self.on_zoom_changed(self.zoom)
+            return
+
+        start = self.zoom
+        steps = 5
+
+        def step(i: int) -> None:
+            t = i / steps
+            self.zoom = round(start + (clamped - start) * t, 2)
+            self.request_render()
+            if i < steps:
+                self.after(18, lambda: step(i + 1))
+            elif self.on_zoom_changed:
+                self.on_zoom_changed(self.zoom)
+
+        step(1)
+
+    def set_reading_mode(self, mode: str) -> None:
+        self.reading_mode = mode
+        self.canvas.configure(bg="#141526" if mode == "dark" else COLORS["bg"])
+        self.request_render()
+
+    def apply_cursor(self) -> None:
+        spec = resolve_tool_cursor(self.tool_state.active_tool, self.canvas)
+        try:
+            self.canvas.configure(cursor=spec)
+        except Exception:
+            self.canvas.configure(cursor="arrow")
+
+    # ------------------------------------------------------------------
+    # Background Rendering & Page Flip Animation
+    # ------------------------------------------------------------------
+    def request_render(self) -> None:
+        if self.doc is None:
+            return
+        doc = self.doc
+        pno = self.current_page
+        zoom = self.zoom
+        mode = self.reading_mode
+        self._render_gen += 1
+        gen = self._render_gen
+
+        def worker() -> None:
+            try:
+                img = doc.render_page(pno, zoom=zoom, reading_mode=mode)
+                words = doc.get_word_boxes(pno)
+                # Pre-warm adjacent pages into 5-page cache quietly
+                for neighbor in (pno - 1, pno + 1):
+                    if 0 <= neighbor < doc.page_count and gen == self._render_gen:
+                        try:
+                            doc.render_page(neighbor, zoom=zoom, reading_mode=mode)
+                        except Exception:
+                            pass
+                if gen == self._render_gen:
+                    try:
+                        self.after(0, lambda: self._apply_rendered_page(img, words, gen))
+                    except RuntimeError:
+                        pass
+            except Exception as exc:
+                if "main loop" not in str(exc):
+                    logger.exception("Page render failed: %s", exc)
+
+        self._render_executor.submit(worker)
+
+    def _render_with_page_flip(self, old_img: Image.Image, direction: int) -> None:
+        """Feature 6: Smooth CSS-style page turn animation via Pillow frame interpolation."""
+        if self.doc is None:
+            return
+        doc = self.doc
+        pno = self.current_page
+        zoom = self.zoom
+        mode = self.reading_mode
+        self._render_gen += 1
+        gen = self._render_gen
+
+        def worker() -> None:
+            try:
+                new_img = doc.render_page(pno, zoom=zoom, reading_mode=mode)
+                words = doc.get_word_boxes(pno)
+                if gen == self._render_gen:
+                    try:
+                        self.after(0, lambda: self._play_flip_frames(old_img, new_img, words, direction, gen))
+                    except RuntimeError:
+                        pass
+            except Exception as exc:
+                logger.warning("Flip render failed: %s", exc)
+                try:
+                    self.after(0, self.request_render)
+                except RuntimeError:
+                    pass
+
+        self._render_executor.submit(worker)
+
+    def _play_flip_frames(
+        self,
+        old_img: Image.Image,
+        new_img: Image.Image,
+        words: List[Tuple[float, float, float, float, str]],
+        direction: int,
+        gen: int,
+    ) -> None:
+        if gen != self._render_gen or not self.winfo_exists():
+            return
+        w, h = new_img.size
+        old_resized = old_img.resize((w, h), Image.Resampling.BILINEAR) if old_img.size != (w, h) else old_img
+
+        total_frames = 8
+        self._flip_animating = True
+        self._compute_page_origin(w, h)
+
+        def draw_frame(idx: int) -> None:
+            if gen != self._render_gen or not self.winfo_exists():
+                self._flip_animating = False
+                return
+            t = idx / total_frames
+            # First half folds old page toward spine; second half unfolds new page
+            frame = Image.new("RGB", (w, h), (26, 26, 46))
+            if t < 0.5:
+                prog = 1.0 - (t * 2.0)
+                fold_w = max(2, int(w * prog))
+                sliced = old_resized.resize((fold_w, h), Image.Resampling.BILINEAR)
+                # Subtle page-curl shadow
+                shade = int(45 * (1.0 - prog))
+                if shade > 0:
+                    overlay = Image.new("RGB", (fold_w, h), (0, 0, 0))
+                    sliced = Image.blend(sliced, overlay, min(0.45, shade / 255.0))
+                x_pos = 0 if direction > 0 else (w - fold_w)
+                frame.paste(new_img, (0, 0))
+                frame.paste(sliced, (x_pos, 0))
+            else:
+                prog = (t - 0.5) * 2.0
+                fold_w = max(2, int(w * prog))
+                sliced = new_img.resize((fold_w, h), Image.Resampling.BILINEAR)
+                x_pos = (w - fold_w) if direction > 0 else 0
+                frame.paste(old_resized, (0, 0))
+                frame.paste(sliced, (x_pos, 0))
+
+            self._flip_photo = ImageTk.PhotoImage(frame)
+            self.canvas.delete("all")
+            self.canvas.create_image(self._page_ox, self._page_oy, anchor="nw", image=self._flip_photo)
+            if idx < total_frames:
+                self.after(16, lambda: draw_frame(idx + 1))
+            else:
+                self._flip_animating = False
+                self._apply_rendered_page(new_img, words, gen)
+
+        draw_frame(1)
+
+    def _compute_page_origin(self, img_w: int, img_h: int) -> None:
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        pad = 24
+        self._page_w_px = img_w
+        self._page_h_px = img_h
+        self._page_ox = max(pad, (cw - img_w) / 2.0)
+        self._page_oy = max(pad, (ch - img_h) / 2.0) if img_h + pad * 2 < ch else pad
+        scroll_w = max(cw, img_w + pad * 2)
+        scroll_h = max(ch, img_h + pad * 2)
+        self.canvas.configure(scrollregion=(0, 0, scroll_w, scroll_h))
+
+    def _apply_rendered_page(
+        self,
+        img: Image.Image,
+        words: List[Tuple[float, float, float, float, str]],
+        gen: int,
+    ) -> None:
+        if gen != self._render_gen or not self.winfo_exists():
+            return
+        self._base_pil = img
+        self._word_boxes = words
+        self._page_photo = ImageTk.PhotoImage(img)
+        self._compute_page_origin(img.width, img.height)
+        self.redraw_canvas()
+
+    def _on_canvas_configure(self, _event=None) -> None:
+        if self._base_pil is not None and not self._flip_animating:
+            self._compute_page_origin(self._base_pil.width, self._base_pil.height)
+            self.redraw_canvas()
+
+    # ------------------------------------------------------------------
+    # Coordinate Transforms
+    # ------------------------------------------------------------------
+    def _canvas_to_pdf(self, cx: float, cy: float) -> Tuple[float, float]:
+        canvas_x = self.canvas.canvasx(cx)
+        canvas_y = self.canvas.canvasy(cy)
+        return ((canvas_x - self._page_ox) / self.zoom, (canvas_y - self._page_oy) / self.zoom)
+
+    def _pdf_to_canvas(self, px: float, py: float) -> Tuple[float, float]:
+        return (self._page_ox + px * self.zoom, self._page_oy + py * self.zoom)
+
+    # ------------------------------------------------------------------
+    # Redraw Page + RGBA Overlay (Highlights/Filled Shapes) + Vector Annotations
+    # ------------------------------------------------------------------
+    def redraw_canvas(self) -> None:
+        if self._page_photo is None or self.doc is None or self._flip_animating:
+            return
+        self.canvas.delete("all")
+        self._embedded_photos.clear()
+
+        ox, oy = self._page_ox, self._page_oy
+        pw, ph = self._page_w_px, self._page_h_px
+
+        # Drop shadow & crisp page border behind PDF page
+        self.canvas.create_rectangle(
+            ox + 5, oy + 5, ox + pw + 5, oy + ph + 5,
+            fill="#0b0c16", outline="", tags="shadow",
+        )
+        # Base rendered PDF page
+        self.canvas.create_image(ox, oy, anchor="nw", image=self._page_photo, tags="page")
+        border_col = "#2e3554" if self.reading_mode == "dark" else COLORS["border"]
+        self.canvas.create_rectangle(
+            ox - 1, oy - 1, ox + pw + 1, oy + ph + 1,
+            outline=border_col, width=1, tags="page_border",
+        )
+
+        # Build true-alpha RGBA overlay for highlights, filled shapes, search & text selection
+        annots = self.doc.annotations.get_page_annotations(self.current_page)
+        overlay = Image.new("RGBA", (max(1, pw), max(1, ph)), (0, 0, 0, 0))
+        odraw = ImageDraw.Draw(overlay, "RGBA")
+        has_rgba = False
+
+        # Search highlights
+        for idx, (pno, r) in enumerate(self._search_matches):
+            if pno != self.current_page:
+                continue
+            has_rgba = True
+            is_active = idx == self._search_index
+            fill = (255, 152, 0, 130) if is_active else (255, 235, 59, 110)
+            odraw.rectangle(
+                [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
+                fill=fill,
+            )
+
+        # Text selection blue highlights
+        for r in self._selected_word_rects:
+            has_rgba = True
+            odraw.rectangle(
+                [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
+                fill=(66, 165, 245, 95),
+            )
+
+        # TTS active sentence highlights
+        for r in self._tts_rects:
+            has_rgba = True
+            odraw.rectangle(
+                [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
+                fill=(233, 69, 96, 85),
+            )
+
+        # Highlight & filled shape RGBA annotations
+        for item in annots:
+            if isinstance(item, HighlightAnnot):
+                has_rgba = True
+                rgba = hex_to_rgba_int(item.color, item.opacity)
+                for r in item.rects:
+                    odraw.rectangle(
+                        [
+                            min(r[0], r[2]) * self.zoom,
+                            min(r[1], r[3]) * self.zoom,
+                            max(r[0], r[2]) * self.zoom,
+                            max(r[1], r[3]) * self.zoom,
+                        ],
+                        fill=rgba,
+                    )
+            elif isinstance(item, ShapeAnnot) and item.fill_color and item.fill_opacity > 0.01:
+                if item.shape_type in ("rect", "ellipse"):
+                    has_rgba = True
+                    rgba = hex_to_rgba_int(item.fill_color, item.fill_opacity)
+                    box = [
+                        min(item.x0, item.x1) * self.zoom,
+                        min(item.y0, item.y1) * self.zoom,
+                        max(item.x0, item.x1) * self.zoom,
+                        max(item.y0, item.y1) * self.zoom,
+                    ]
+                    if item.shape_type == "rect":
+                        odraw.rectangle(box, fill=rgba)
+                    else:
+                        odraw.ellipse(box, fill=rgba)
+
+        if has_rgba:
+            self._overlay_photo = ImageTk.PhotoImage(overlay)
+            self.canvas.create_image(ox, oy, anchor="nw", image=self._overlay_photo, tags="overlay")
+
+        # Draw crisp vector / widget annotations on top
+        for item in annots:
+            self._draw_annotation_item(item)
+
+        # Draw selection bounding box + resize handles
+        if self._selected_annot_id:
+            sel = self.doc.annotations.get_by_id(self._selected_annot_id)
+            if sel and sel.page == self.current_page:
+                self._draw_selection_handles(sel)
+
+    def _draw_annotation_item(self, item: AnyAnnotation) -> None:
+        z = self.zoom
+        if isinstance(item, PenStrokeAnnot):
+            if len(item.points) >= 2:
+                smoothed = smooth_bezier_points(item.points, steps_per_segment=5)
+                flat: List[float] = []
+                for px, py in smoothed:
+                    cx, cy = self._pdf_to_canvas(px, py)
+                    flat.extend((cx, cy))
+                self.canvas.create_line(
+                    *flat,
+                    fill=item.color,
+                    width=max(1.0, item.width * z),
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                    smooth=True,
+                )
+
+        elif isinstance(item, ShapeAnnot):
+            x0, y0 = self._pdf_to_canvas(item.x0, item.y0)
+            x1, y1 = self._pdf_to_canvas(item.x1, item.y1)
+            w = max(1.0, item.stroke_width * z)
+            if item.shape_type == "rect":
+                self.canvas.create_rectangle(
+                    min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1),
+                    outline=item.border_color, width=w,
+                )
+            elif item.shape_type == "ellipse":
+                self.canvas.create_oval(
+                    min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1),
+                    outline=item.border_color, width=w,
+                )
+            elif item.shape_type == "line":
+                self.canvas.create_line(x0, y0, x1, y1, fill=item.border_color, width=w, capstyle=tk.ROUND)
+            elif item.shape_type == "arrow":
+                self.canvas.create_line(
+                    x0, y0, x1, y1,
+                    fill=item.border_color,
+                    width=w,
+                    arrow=tk.LAST,
+                    arrowshape=(10 + w * 2, 13 + w * 2, 5 + w),
+                )
+
+        elif isinstance(item, ImageAnnot):
+            try:
+                pil = Image.open(io.BytesIO(item.image_bytes)).convert("RGBA")
+                tw = max(4, int(round(item.width * z)))
+                th = max(4, int(round(item.height * z)))
+                resized = pil.resize((tw, th), Image.Resampling.LANCZOS)
+                photo = ImageTk.PhotoImage(resized)
+                self._embedded_photos.append(photo)
+                cx, cy = self._pdf_to_canvas(item.x, item.y)
+                self.canvas.create_image(cx, cy, anchor="nw", image=photo)
+            except Exception as exc:
+                logger.warning("Failed rendering embedded image: %s", exc)
+
+        elif isinstance(item, TextBoxAnnot):
+            cx, cy = self._pdf_to_canvas(item.x, item.y)
+            style_parts = []
+            if item.bold:
+                style_parts.append("bold")
+            if item.italic:
+                style_parts.append("italic")
+            if item.underline:
+                style_parts.append("underline")
+            font_spec = (item.font_family, max(6, int(round(item.font_size * z))), " ".join(style_parts))
+            self.canvas.create_text(
+                cx,
+                cy,
+                anchor="nw",
+                text=item.text,
+                fill=item.color,
+                font=font_spec,
+                width=max(40, item.width * z),
+            )
+
+        elif isinstance(item, StickyNoteAnnot):
+            cx, cy = self._pdf_to_canvas(item.x, item.y)
+            if item.collapsed:
+                sz = item.ICON_SIZE * z
+                self.canvas.create_rectangle(
+                    cx, cy, cx + sz, cy + sz,
+                    fill="#FFF59D", outline="#FBC02D", width=2,
+                )
+                self.canvas.create_line(cx + 4, cy + sz * 0.35, cx + sz - 4, cy + sz * 0.35, fill="#795548", width=1.5)
+                self.canvas.create_line(cx + 4, cy + sz * 0.60, cx + sz - 6, cy + sz * 0.60, fill="#795548", width=1.5)
+            else:
+                w = item.width * z
+                h = item.height * z
+                # Sticky note header + body
+                self.canvas.create_rectangle(
+                    cx, cy, cx + w, cy + h,
+                    fill="#FFF9C4", outline="#FBC02D", width=2,
+                )
+                self.canvas.create_rectangle(
+                    cx, cy, cx + w, cy + 18 * z,
+                    fill="#FFEE58", outline="#FBC02D", width=1,
+                )
+                self.canvas.create_text(
+                    cx + 6 * z, cy + 9 * z, anchor="w",
+                    text="📝 Note (dbl-click to edit)",
+                    fill="#5d4037",
+                    font=("Segoe UI", max(7, int(8 * z)), "bold"),
+                )
+                self.canvas.create_text(
+                    cx + 6 * z,
+                    cy + 24 * z,
+                    anchor="nw",
+                    text=item.text or "(empty note)",
+                    fill="#212121",
+                    font=("Segoe UI", max(8, int(10 * z))),
+                    width=max(40, w - 12 * z),
+                )
+
+    def _draw_selection_handles(self, item: AnyAnnotation) -> None:
+        x0, y0, x1, y1 = item.bounding_box()
+        cx0, cy0 = self._pdf_to_canvas(x0, y0)
+        cx1, cy1 = self._pdf_to_canvas(x1, y1)
+        self.canvas.create_rectangle(
+            cx0 - 2, cy0 - 2, cx1 + 2, cy1 + 2,
+            outline="#4fc3f7", width=1.5, dash=(4, 3),
+        )
+        if isinstance(item, (ImageAnnot, ShapeAnnot)):
+            hs = 5
+            for hx, hy in ((cx0, cy0), (cx1, cy0), (cx0, cy1), (cx1, cy1)):
+                self.canvas.create_rectangle(
+                    hx - hs, hy - hs, hx + hs, hy + hs,
+                    fill="#ffffff", outline="#0f3460", width=1.5,
+                )
+
+    # ------------------------------------------------------------------
+    # Mouse & Tool Interactions
+    # ------------------------------------------------------------------
+    def _on_mouse_down(self, event: tk.Event) -> None:
+        if self.on_focus_gained:
+            self.on_focus_gained(self)
+        self.canvas.focus_set()
+
+        if self.doc is None:
+            return
+
+        # Commit any active inline editor if clicking outside
+        self._close_inline_editor(commit=True)
+
+        px, py = self._canvas_to_pdf(event.x, event.y)
+        tool = self.tool_state.active_tool
+
+        if tool == "arrow":
+            # Check resize handles of currently selected image/shape first
+            if self._selected_annot_id:
+                sel = self.doc.annotations.get_by_id(self._selected_annot_id)
+                if sel and sel.page == self.current_page and isinstance(sel, (ImageAnnot, ShapeAnnot)):
+                    corner = self._hit_resize_corner(sel, event.x, event.y)
+                    if corner:
+                        self._drag_mode = "resize_annot"
+                        self._resize_corner = corner
+                        self._orig_bbox = sel.bounding_box()
+                        self._drag_start_pdf = (px, py)
+                        return
+
+            hit = self.doc.annotations.find_topmost_at(self.current_page, px, py)
+            if hit is not None:
+                self._selected_annot_id = hit.id
+                if isinstance(hit, StickyNoteAnnot):
+                    if hit.collapsed:
+                        hit.collapsed = False
+                        self.doc.push_undo_state()
+                    else:
+                        # Clicking top-right collapse zone collapses note
+                        bx0, by0, bx1, _ = hit.bounding_box()
+                        if px >= bx1 - 24 and py <= by0 + 22:
+                            hit.collapsed = True
+                self._drag_mode = "move_annot"
+                self._drag_start_pdf = (px, py)
+                self.redraw_canvas()
+                return
+
+            # Collapse any expanded sticky notes when clicking empty page
+            collapsed_any = False
+            for a in self.doc.annotations.get_page_annotations(self.current_page):
+                if isinstance(a, StickyNoteAnnot) and not a.collapsed:
+                    a.collapsed = True
+                    collapsed_any = True
+            self._selected_annot_id = None
+            if collapsed_any:
+                self.redraw_canvas()
+
+            self._drag_mode = "pan"
+            self.canvas.scan_mark(event.x, event.y)
+            return
+
+        if tool == "select":
+            self._drag_mode = "select_text"
+            self._drag_start_pdf = (px, py)
+            self._selected_word_rects.clear()
+            self._selected_text = ""
+            self.redraw_canvas()
+            return
+
+        if tool == "highlighter":
+            self._drag_mode = "draw_highlight"
+            self._drag_start_pdf = (px, py)
+            self._drag_start_canvas = (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+            return
+
+        if tool == "pen":
+            self._drag_mode = "draw_pen"
+            self._pen_points_pdf = [(px, py)]
+            return
+
+        if tool == "eraser":
+            self._drag_mode = "erase"
+            self._eraser_dirty = False
+            self._perform_erase(px, py)
+            return
+
+        if tool == "text":
+            self._create_or_edit_textbox(px, py)
+            return
+
+        if tool == "sticky":
+            note = StickyNoteAnnot(page=self.current_page, x=px, y=py, text="", collapsed=False)
+            self.doc.annotations.add(note)
+            self._selected_annot_id = note.id
+            self.doc.push_undo_state()
+            self.redraw_canvas()
+            self._open_sticky_editor(note)
+            if self.on_annotations_changed:
+                self.on_annotations_changed()
+            return
+
+        if tool == "shape":
+            self._drag_mode = "draw_shape"
+            self._drag_start_pdf = (px, py)
+            self._drag_start_canvas = (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+            return
+
+    def _on_mouse_drag(self, event: tk.Event) -> None:
+        if self.doc is None or not self._drag_mode:
+            return
+        px, py = self._canvas_to_pdf(event.x, event.y)
+        cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
+
+        if self._drag_mode == "pan":
+            self.canvas.scan_dragto(event.x, event.y, gain=1)
+            return
+
+        if self._drag_mode == "move_annot" and self._selected_annot_id:
+            sel = self.doc.annotations.get_by_id(self._selected_annot_id)
+            if sel is None:
+                return
+            dx = px - self._drag_start_pdf[0]
+            dy = py - self._drag_start_pdf[1]
+            self._drag_start_pdf = (px, py)
+            self._move_annotation(sel, dx, dy)
+            self.redraw_canvas()
+            return
+
+        if self._drag_mode == "resize_annot" and self._selected_annot_id:
+            sel = self.doc.annotations.get_by_id(self._selected_annot_id)
+            if sel is None:
+                return
+            self._resize_annotation(sel, px, py)
+            self.redraw_canvas()
+            return
+
+        if self._drag_mode == "select_text":
+            x0, y0 = min(self._drag_start_pdf[0], px), min(self._drag_start_pdf[1], py)
+            x1, y1 = max(self._drag_start_pdf[0], px), max(self._drag_start_pdf[1], py)
+            chosen_rects = []
+            chosen_words = []
+            for wx0, wy0, wx1, wy1, word in self._word_boxes:
+                if wx1 >= x0 and wx0 <= x1 and wy1 >= y0 and wy0 <= y1:
+                    chosen_rects.append((wx0, wy0, wx1, wy1))
+                    chosen_words.append(word)
+            self._selected_word_rects = chosen_rects
+            self._selected_text = " ".join(chosen_words)
+            self.redraw_canvas()
+            return
+
+        if self._drag_mode == "draw_highlight":
+            if self._temp_canvas_item:
+                self.canvas.delete(self._temp_canvas_item)
+            sx, sy = self._drag_start_canvas
+            self._temp_canvas_item = self.canvas.create_rectangle(
+                sx, sy, cx, cy,
+                outline=self.tool_state.highlight_color,
+                width=2,
+                dash=(3, 2),
+            )
+            return
+
+        if self._drag_mode == "draw_pen":
+            last_x, last_y = self._pen_points_pdf[-1]
+            if abs(px - last_x) + abs(py - last_y) >= 1.2:
+                lcx, lcy = self._pdf_to_canvas(last_x, last_y)
+                self._pen_points_pdf.append((px, py))
+                self.canvas.create_line(
+                    lcx, lcy, cx, cy,
+                    fill=self.tool_state.pen_color,
+                    width=max(1.0, self.tool_state.pen_width * self.zoom),
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                    tags="live_pen",
+                )
+            return
+
+        if self._drag_mode == "erase":
+            self._perform_erase(px, py)
+            return
+
+        if self._drag_mode == "draw_shape":
+            if self._temp_canvas_item:
+                self.canvas.delete(self._temp_canvas_item)
+            sx, sy = self._drag_start_canvas
+            st = self.tool_state.shape_type
+            w = max(1.0, self.tool_state.shape_stroke_width * self.zoom)
+            col = self.tool_state.shape_border_color
+            if st == "rect":
+                self._temp_canvas_item = self.canvas.create_rectangle(sx, sy, cx, cy, outline=col, width=w)
+            elif st == "ellipse":
+                self._temp_canvas_item = self.canvas.create_oval(sx, sy, cx, cy, outline=col, width=w)
+            elif st == "line":
+                self._temp_canvas_item = self.canvas.create_line(sx, sy, cx, cy, fill=col, width=w)
+            elif st == "arrow":
+                self._temp_canvas_item = self.canvas.create_line(
+                    sx, sy, cx, cy, fill=col, width=w, arrow=tk.LAST
+                )
+
+    def _on_mouse_up(self, event: tk.Event) -> None:
+        if self.doc is None or not self._drag_mode:
+            return
+        mode = self._drag_mode
+        self._drag_mode = None
+        if self._temp_canvas_item:
+            self.canvas.delete(self._temp_canvas_item)
+            self._temp_canvas_item = None
+
+        px, py = self._canvas_to_pdf(event.x, event.y)
+
+        if mode in ("move_annot", "resize_annot"):
+            self.doc.annotations.dirty = True
+            self.doc.push_undo_state()
+            if self.on_annotations_changed:
+                self.on_annotations_changed()
+            return
+
+        if mode == "draw_highlight":
+            sx, sy = self._drag_start_pdf
+            if abs(px - sx) > 3 and abs(py - sy) > 3:
+                hl = HighlightAnnot(
+                    page=self.current_page,
+                    rects=[(min(sx, px), min(sy, py), max(sx, px), max(sy, py))],
+                    color=self.tool_state.highlight_color,
+                    opacity=0.40,
+                )
+                self.doc.annotations.add(hl)
+                self.doc.push_undo_state()
+                self.redraw_canvas()
+                if self.on_annotations_changed:
+                    self.on_annotations_changed()
+            return
+
+        if mode == "draw_pen":
+            if len(self._pen_points_pdf) >= 2:
+                stroke = PenStrokeAnnot(
+                    page=self.current_page,
+                    points=list(self._pen_points_pdf),
+                    color=self.tool_state.pen_color,
+                    width=float(self.tool_state.pen_width),
+                )
+                self.doc.annotations.add(stroke)
+                self.doc.push_undo_state()
+                self.redraw_canvas()
+                if self.on_annotations_changed:
+                    self.on_annotations_changed()
+            self._pen_points_pdf.clear()
+            return
+
+        if mode == "erase":
+            if self._eraser_dirty:
+                self.doc.push_undo_state()
+                if self.on_annotations_changed:
+                    self.on_annotations_changed()
+            return
+
+        if mode == "draw_shape":
+            sx, sy = self._drag_start_pdf
+            if abs(px - sx) > 3 or abs(py - sy) > 3:
+                shape = ShapeAnnot(
+                    page=self.current_page,
+                    shape_type=self.tool_state.shape_type,
+                    x0=sx,
+                    y0=sy,
+                    x1=px,
+                    y1=py,
+                    border_color=self.tool_state.shape_border_color,
+                    fill_color=self.tool_state.shape_fill_color,
+                    fill_opacity=self.tool_state.shape_fill_opacity,
+                    stroke_width=float(self.tool_state.shape_stroke_width),
+                )
+                self.doc.annotations.add(shape)
+                self._selected_annot_id = shape.id
+                self.doc.push_undo_state()
+                self.redraw_canvas()
+                if self.on_annotations_changed:
+                    self.on_annotations_changed()
+
+    def _on_double_click(self, event: tk.Event) -> None:
+        if self.doc is None:
+            return
+        px, py = self._canvas_to_pdf(event.x, event.y)
+        hit = self.doc.annotations.find_topmost_at(self.current_page, px, py)
+        if isinstance(hit, TextBoxAnnot):
+            self._open_textbox_editor(hit)
+        elif isinstance(hit, StickyNoteAnnot):
+            hit.collapsed = False
+            self.redraw_canvas()
+            self._open_sticky_editor(hit)
+
+    def _perform_erase(self, px: float, py: float) -> None:
+        if self.doc is None:
+            return
+        radius = self.tool_state.eraser_size / max(0.5, self.zoom)
+        removed = self.doc.annotations.erase_at(self.current_page, px, py, radius=radius)
+        if removed:
+            self._eraser_dirty = True
+            if self._selected_annot_id in {r.id for r in removed}:
+                self._selected_annot_id = None
+            self.redraw_canvas()
+
+    def _move_annotation(self, item: AnyAnnotation, dx: float, dy: float) -> None:
+        if isinstance(item, (TextBoxAnnot, ImageAnnot, StickyNoteAnnot)):
+            item.x += dx
+            item.y += dy
+        elif isinstance(item, ShapeAnnot):
+            item.x0 += dx
+            item.y0 += dy
+            item.x1 += dx
+            item.y1 += dy
+        elif isinstance(item, HighlightAnnot):
+            item.rects = [(r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy) for r in item.rects]
+        elif isinstance(item, PenStrokeAnnot):
+            item.points = [(p[0] + dx, p[1] + dy) for p in item.points]
+
+    def _hit_resize_corner(self, item: AnyAnnotation, canvas_x_ev: float, canvas_y_ev: float) -> Optional[str]:
+        cx = self.canvas.canvasx(canvas_x_ev)
+        cy = self.canvas.canvasy(canvas_y_ev)
+        x0, y0, x1, y1 = item.bounding_box()
+        corners = {
+            "nw": self._pdf_to_canvas(x0, y0),
+            "ne": self._pdf_to_canvas(x1, y0),
+            "sw": self._pdf_to_canvas(x0, y1),
+            "se": self._pdf_to_canvas(x1, y1),
+        }
+        for name, (hx, hy) in corners.items():
+            if abs(cx - hx) <= 9 and abs(cy - hy) <= 9:
+                return name
+        return None
+
+    def _resize_annotation(self, item: AnyAnnotation, px: float, py: float) -> None:
+        ox0, oy0, ox1, oy1 = self._orig_bbox
+        c = self._resize_corner or "se"
+        nx0, ny0, nx1, ny1 = ox0, oy0, ox1, oy1
+        if "w" in c:
+            nx0 = min(px, ox1 - 12)
+        if "e" in c:
+            nx1 = max(px, ox0 + 12)
+        if "n" in c:
+            ny0 = min(py, oy1 - 12)
+        if "s" in c:
+            ny1 = max(py, oy0 + 12)
+
+        if isinstance(item, ImageAnnot):
+            # Proportional resize
+            orig_w = max(1.0, ox1 - ox0)
+            orig_h = max(1.0, oy1 - oy0)
+            aspect = orig_w / orig_h
+            new_w = max(16.0, nx1 - nx0)
+            new_h = new_w / aspect
+            if "n" in c:
+                ny0 = oy1 - new_h
+            else:
+                ny1 = ny0 + new_h
+            if "w" in c:
+                nx0 = ox1 - new_w
+            item.x = nx0
+            item.y = ny0
+            item.width = new_w
+            item.height = new_h
+        elif isinstance(item, ShapeAnnot):
+            item.x0, item.y0, item.x1, item.y1 = nx0, ny0, nx1, ny1
+
+    def delete_selected_annotation(self) -> None:
+        if self.doc is None or not self._selected_annot_id:
+            return
+        removed = self.doc.annotations.remove_by_id(self._selected_annot_id)
+        self._selected_annot_id = None
+        if removed:
+            self.doc.push_undo_state()
+            self.redraw_canvas()
+            if self.on_annotations_changed:
+                self.on_annotations_changed()
+
+    def insert_image_bytes(self, img_bytes: bytes) -> None:
+        """Feature 12 & 24: Insert image centered on current page."""
+        if self.doc is None:
+            return
+        with Image.open(io.BytesIO(img_bytes)) as pil:
+            iw, ih = pil.size
+        pw, ph = self.doc.get_page_size(self.current_page)
+        max_w = pw * 0.55
+        max_h = ph * 0.55
+        scale = min(1.0, max_w / max(1, iw), max_h / max(1, ih))
+        w = max(24.0, iw * scale)
+        h = max(24.0, ih * scale)
+        annot = ImageAnnot(
+            page=self.current_page,
+            x=(pw - w) / 2.0,
+            y=(ph - h) / 2.0,
+            width=w,
+            height=h,
+            image_bytes=img_bytes,
+        )
+        self.doc.annotations.add(annot)
+        self._selected_annot_id = annot.id
+        self.doc.push_undo_state()
+        self.redraw_canvas()
+        if self.on_annotations_changed:
+            self.on_annotations_changed()
+
+    # ------------------------------------------------------------------
+    # Inline Editors for Side Text & Sticky Notes
+    # ------------------------------------------------------------------
+    def _create_or_edit_textbox(self, px: float, py: float) -> None:
+        if self.doc is None:
+            return
+        hit = self.doc.annotations.find_topmost_at(self.current_page, px, py)
+        if isinstance(hit, TextBoxAnnot):
+            self._open_textbox_editor(hit)
+            return
+        tb = TextBoxAnnot(
+            page=self.current_page,
+            x=px,
+            y=py,
+            text="",
+            font_family=self.tool_state.text_font,
+            font_size=self.tool_state.text_size,
+            color=self.tool_state.text_color,
+            bold=self.tool_state.text_bold,
+            italic=self.tool_state.text_italic,
+            underline=self.tool_state.text_underline,
+        )
+        self.doc.annotations.add(tb)
+        self._selected_annot_id = tb.id
+        self._open_textbox_editor(tb, is_new=True)
+
+    def _open_textbox_editor(self, tb: TextBoxAnnot, is_new: bool = False) -> None:
+        self._close_inline_editor(commit=True)
+        cx, cy = self._pdf_to_canvas(tb.x, tb.y)
+        txt = tk.Text(
+            self.canvas,
+            width=24,
+            height=3,
+            bg="#ffffff",
+            fg=tb.color,
+            insertbackground=tb.color,
+            font=(tb.font_family, max(9, int(tb.font_size * self.zoom))),
+            bd=2,
+            relief="solid",
+            wrap="word",
+        )
+        txt.insert("1.0", tb.text)
+        txt.focus_set()
+
+        def commit(_event=None) -> None:
+            if not txt.winfo_exists():
+                return
+            content = txt.get("1.0", "end").rstrip("\n")
+            self._destroy_inline_widget()
+            if content.strip():
+                tb.text = content
+                tb.font_family = self.tool_state.text_font
+                tb.font_size = self.tool_state.text_size
+                tb.color = self.tool_state.text_color
+                tb.bold = self.tool_state.text_bold
+                tb.italic = self.tool_state.text_italic
+                tb.underline = self.tool_state.text_underline
+                if self.doc:
+                    self.doc.push_undo_state()
+            elif self.doc and is_new:
+                self.doc.annotations.remove_by_id(tb.id)
+            self.redraw_canvas()
+            if self.on_annotations_changed:
+                self.on_annotations_changed()
+
+        txt.bind("<Escape>", commit)
+        self._inline_commit_fn = commit
+        self._inline_widget = txt
+        self._inline_editor_win = self.canvas.create_window(cx, cy, anchor="nw", window=txt)
+
+    def _open_sticky_editor(self, note: StickyNoteAnnot) -> None:
+        self._close_inline_editor(commit=True)
+        cx, cy = self._pdf_to_canvas(note.x, note.y)
+        frame = tk.Frame(self.canvas, bg="#FFF59D", bd=2, relief="ridge")
+        head = tk.Frame(frame, bg="#FFEE58")
+        head.pack(fill="x")
+        tk.Label(
+            head, text="Sticky Note (Esc to save)", bg="#FFEE58", fg="#5d4037",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left", padx=4)
+
+        txt = tk.Text(
+            frame,
+            width=24,
+            height=6,
+            bg="#FFF9C4",
+            fg="#212121",
+            font=("Segoe UI", 10),
+            bd=0,
+            wrap="word",
+        )
+        txt.insert("1.0", note.text)
+        txt.pack(padx=4, pady=4)
+        txt.focus_set()
+
+        def commit(_event=None) -> None:
+            if not frame.winfo_exists():
+                return
+            note.text = txt.get("1.0", "end").rstrip("\n")
+            self._destroy_inline_widget()
+            if self.doc:
+                self.doc.push_undo_state()
+            self.redraw_canvas()
+            if self.on_annotations_changed:
+                self.on_annotations_changed()
+
+        tk.Button(
+            head, text="✓", bg="#FBC02D", fg="#212121", bd=0, padx=6, command=commit
+        ).pack(side="right")
+        txt.bind("<Escape>", commit)
+        self._inline_commit_fn = commit
+        self._inline_widget = frame
+        self._inline_editor_win = self.canvas.create_window(cx, cy, anchor="nw", window=frame)
+
+    def _destroy_inline_widget(self) -> None:
+        if self._inline_editor_win is not None:
+            try:
+                self.canvas.delete(self._inline_editor_win)
+            except Exception:
+                pass
+            self._inline_editor_win = None
+        if self._inline_widget is not None:
+            try:
+                self._inline_widget.destroy()
+            except Exception:
+                pass
+            self._inline_widget = None
+
+    def _close_inline_editor(self, commit: bool = True) -> None:
+        if self._inline_widget is None:
+            return
+        if commit and hasattr(self, "_inline_commit_fn"):
+            self._inline_commit_fn()
+        else:
+            self._destroy_inline_widget()
+
+    # ------------------------------------------------------------------
+    # Scroll, Zoom, Clipboard, Context Menu
+    # ------------------------------------------------------------------
+    def _on_mousewheel(self, event: tk.Event) -> None:
+        if event.state & 0x0004:
+            self._on_ctrl_mousewheel(event)
+            return
+        delta = -1 if event.delta > 0 else 1
+        self.canvas.yview_scroll(delta * 3, "units")
+
+    def _on_ctrl_mousewheel(self, event: tk.Event) -> None:
+        step = 0.1 if event.delta > 0 else -0.1
+        self.set_zoom(self.zoom + step, smooth=False)
+
+    def copy_selected_text(self) -> bool:
+        if not self._selected_text:
+            return False
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(self._selected_text)
+            return True
+        except Exception:
+            return False
+
+    def _on_right_click(self, event: tk.Event) -> None:
+        if self.doc is None:
+            return
+        self._ctx_menu.delete(0, "end")
+        if self._selected_text:
+            self._ctx_menu.add_command(label="Copy Selected Text (Ctrl+C)", command=self.copy_selected_text)
+        if self.on_ai_summarize:
+            label = "Summarize with AI (Selection)" if self._selected_text else "Summarize Page with AI"
+            text_to_sum = self._selected_text or self.doc.get_page_text(self.current_page)
+            is_sel = bool(self._selected_text)
+            self._ctx_menu.add_command(
+                label=label,
+                command=lambda t=text_to_sum, s=is_sel: self.on_ai_summarize(t, s),
+            )
+        if self.on_export_page_image:
+            self._ctx_menu.add_separator()
+            self._ctx_menu.add_command(
+                label="Export Current Page as Image...",
+                command=lambda: self.on_export_page_image(self.current_page),
+            )
+        try:
+            self._ctx_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._ctx_menu.grab_release()
+
+    # ------------------------------------------------------------------
+    # Search Inside PDF (Ctrl+F)
+    # ------------------------------------------------------------------
+    def show_search(self) -> None:
+        self.search_bar.pack(fill="x", before=self.canvas_wrap)
+        self.search_entry.focus_set()
+        self.search_entry.select_range(0, "end")
+
+    def hide_search(self) -> None:
+        self.search_bar.pack_forget()
+        self._search_matches.clear()
+        self._search_index = -1
+        self.redraw_canvas()
+
+    def _run_search(self) -> None:
+        if self.doc is None:
+            return
+        q = self.search_entry.get().strip()
+        if not q:
+            self._search_matches.clear()
+            self._search_index = -1
+            self.search_count_lbl.configure(text="0 of 0")
+            self.redraw_canvas()
+            return
+        self._search_matches = self.doc.search_text(q)
+        if self._search_matches:
+            self._search_index = 0
+            self._jump_to_search_match()
+        else:
+            self._search_index = -1
+            self.search_count_lbl.configure(text="0 of 0")
+            self.redraw_canvas()
+
+    def next_search_match(self) -> None:
+        if not self._search_matches:
+            return
+        self._search_index = (self._search_index + 1) % len(self._search_matches)
+        self._jump_to_search_match()
+
+    def prev_search_match(self) -> None:
+        if not self._search_matches:
+            return
+        self._search_index = (self._search_index - 1) % len(self._search_matches)
+        self._jump_to_search_match()
+
+    def _jump_to_search_match(self) -> None:
+        total = len(self._search_matches)
+        self.search_count_lbl.configure(text=f"{self._search_index + 1} of {total}")
+        page_num, _ = self._search_matches[self._search_index]
+        if page_num != self.current_page:
+            self.goto_page(page_num)
+        else:
+            self.redraw_canvas()
+
+    # ------------------------------------------------------------------
+    # Bengali Translation Panel & TTS Sentence Highlight
+    # ------------------------------------------------------------------
+    def show_translation_loading(self) -> None:
+        self.translate_panel.pack(fill="x", side="bottom", after=self.canvas_wrap)
+        self.translate_box.configure(state="normal")
+        self.translate_box.delete("1.0", "end")
+        self.translate_box.insert("1.0", "Translating page to Bengali (বাংলা)... Please wait.")
+        self.translate_box.configure(state="disabled")
+
+    def show_translation_result(self, text: str) -> None:
+        self.translate_panel.pack(fill="x", side="bottom", after=self.canvas_wrap)
+        self.translate_box.configure(state="normal")
+        self.translate_box.delete("1.0", "end")
+        self.translate_box.insert("1.0", text)
+        self.translate_box.configure(state="disabled")
+
+    def hide_translation(self) -> None:
+        self.translate_panel.pack_forget()
+
+    def _copy_translation(self) -> None:
+        try:
+            content = self.translate_box.get("1.0", "end").strip()
+            self.clipboard_clear()
+            self.clipboard_append(content)
+        except Exception:
+            pass
+
+    def highlight_tts_sentence(self, sentence: str) -> None:
+        if self.doc is None:
+            return
+        if not sentence:
+            self._tts_rects.clear()
+        else:
+            self._tts_rects = self.doc.search_phrase_rects(self.current_page, sentence)
+        self.redraw_canvas()

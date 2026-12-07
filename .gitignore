@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+env/
+
+# PDF Studio runtime & secret files
+*.log
+*.db
+*.db-wal
+*.db-shm
+*.enc
+*.bak
+.pdf_studio/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
