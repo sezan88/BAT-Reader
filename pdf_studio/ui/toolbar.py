@@ -282,15 +282,30 @@ class Toolbar(ctk.CTkFrame):
                 text_color=COLORS["text_primary"] if (has_doc and can_redo) else COLORS["text_disabled"],
             )
 
+        prev_total = getattr(self, "_cur_total", -1)
         self._cur_page = page_num
         self._cur_total = page_count
         if not self._tts_visible and self.tool_state.active_tool in ("arrow", "select", "sticky"):
-            self.rebuild_context_bar()
+            entry = getattr(self, "_nav_page_entry", None)
+            tot_lbl = getattr(self, "_nav_total_lbl", None)
+            if (
+                entry is not None
+                and tot_lbl is not None
+                and entry.winfo_exists()
+                and prev_total == page_count
+            ):
+                if self.focus_get() is not entry:
+                    entry.delete(0, "end")
+                    entry.insert(0, str(page_num + 1) if page_count > 0 else "0")
+            else:
+                self.rebuild_context_bar()
 
     # ------------------------------------------------------------------
     # Contextual Bar Builders
     # ------------------------------------------------------------------
     def rebuild_context_bar(self) -> None:
+        self._nav_page_entry = None
+        self._nav_total_lbl = None
         for child in self.context_bar.winfo_children():
             child.destroy()
 
@@ -349,13 +364,15 @@ class Toolbar(ctk.CTkFrame):
                 pass
 
         page_entry.bind("<Return>", go)
+        self._nav_page_entry = page_entry
 
-        ctk.CTkLabel(
+        self._nav_total_lbl = ctk.CTkLabel(
             c,
             text=f"/ {tot}",
             font=font_body(),
             text_color=COLORS["text_secondary"],
-        ).pack(side="left", padx=(2, 6))
+        )
+        self._nav_total_lbl.pack(side="left", padx=(2, 6))
 
         ctk.CTkButton(
             c,

@@ -1,12 +1,13 @@
-"""Interactive PDF reader & annotation canvas with 60fps scroll, search, translation, and tools."""
+"""Interactive PDF reader & annotation canvas with continuous vertical scrolling, search, and tools."""
 
 from __future__ import annotations
 
 import io
 import logging
 import tkinter as tk
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageTk
@@ -23,14 +24,18 @@ from core.annotations import (
     smooth_bezier_points,
 )
 from core.pdf_engine import PDFDocumentWrapper
-from ui.themes import COLORS, resolve_tool_cursor, font_body, font_label
+from ui.themes import COLORS, font_body, font_label, resolve_tool_cursor
 from ui.toolbar import ToolState
 
 logger = logging.getLogger("pdf_studio.reader_panel")
 
+PAGE_GAP = 18
+PAGE_PAD = 24
+MAX_TK_PHOTO_CACHE = 9
+
 
 class ReaderPanel(ctk.CTkFrame):
-    """Single PDF viewing & editing canvas with search bar and Bengali translation panel."""
+    """Continuous-scroll PDF viewing & editing canvas with search bar and Bengali translation panel."""
 
     def __init__(
         self,
@@ -60,25 +65,33 @@ class ReaderPanel(ctk.CTkFrame):
 
         self._render_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="PDFRender")
         self._render_gen: int = 0
-        self._base_pil: Optional[Image.Image] = None
-        self._page_photo: Optional[ImageTk.PhotoImage] = None
-        self._overlay_photo: Optional[ImageTk.PhotoImage] = None
+
+        # Continuous scroll virtual layout: [(ox, oy, w_px, h_px), ...]
+        self._page_layouts: List[Tuple[float, float, int, int]] = []
+        self._total_scroll_w: int = 1
+        self._total_scroll_h: int = 1
+
+        # Bounded caches for visible pages
+        self._page_photos: OrderedDict[Tuple[int, int, str], Tuple[Image.Image, ImageTk.PhotoImage]] = OrderedDict()
+        self._pending_renders: Set[Tuple[int, int, str]] = set()
+        self._drawn_pages: Set[int] = set()
+        self._drawn_rendered: Set[int] = set()
+        self._overlay_photos: Dict[int, ImageTk.PhotoImage] = {}
         self._embedded_photos: List[ImageTk.PhotoImage] = []
-        self._page_ox: float = 20.0
-        self._page_oy: float = 20.0
-        self._page_w_px: int = 0
-        self._page_h_px: int = 0
+        self._word_boxes_cache: Dict[int, List[Tuple[float, float, float, float, str]]] = {}
 
         # Selection / Search / TTS highlight state
-        self._word_boxes: List[Tuple[float, float, float, float, str]] = []
+        self._selected_word_page: Optional[int] = None
         self._selected_word_rects: List[Tuple[float, float, float, float]] = []
         self._selected_text: str = ""
         self._search_matches: List[Tuple[int, Tuple[float, float, float, float]]] = []
         self._search_index: int = -1
+        self._tts_page: Optional[int] = None
         self._tts_rects: List[Tuple[float, float, float, float]] = []
 
         # Interactive drawing / manipulation state
         self._drag_mode: Optional[str] = None
+        self._interact_page: int = 0
         self._drag_start_pdf: Tuple[float, float] = (0.0, 0.0)
         self._drag_start_canvas: Tuple[float, float] = (0.0, 0.0)
         self._temp_canvas_item: Optional[int] = None
@@ -92,6 +105,7 @@ class ReaderPanel(ctk.CTkFrame):
 
         self._flip_animating: bool = False
         self._flip_photo: Optional[ImageTk.PhotoImage] = None
+        self._scroll_check_pending: bool = False
 
         self._build_ui()
 
@@ -148,13 +162,15 @@ class ReaderPanel(ctk.CTkFrame):
             bg=COLORS["bg"],
             highlightthickness=0,
             bd=0,
+            yscrollincrement=20,
+            xscrollincrement=20,
         )
         self.canvas.grid(row=0, column=0, sticky="nsew")
 
         self.v_scroll = ctk.CTkScrollbar(
             self.canvas_wrap,
             orientation="vertical",
-            command=self.canvas.yview,
+            command=self._on_vscroll,
             fg_color=COLORS["bg"],
             button_color=COLORS["surface"],
             button_hover_color=COLORS["accent"],
@@ -172,7 +188,7 @@ class ReaderPanel(ctk.CTkFrame):
         self.h_scroll.grid(row=1, column=0, sticky="ew")
 
         self.canvas.configure(
-            yscrollcommand=self.v_scroll.set,
+            yscrollcommand=self._on_canvas_yscroll,
             xscrollcommand=self.h_scroll.set,
         )
 
@@ -180,6 +196,10 @@ class ReaderPanel(ctk.CTkFrame):
         self.canvas.bind("<Configure>", self._on_canvas_configure)
         self.canvas.bind("<MouseWheel>", self._on_mousewheel)
         self.canvas.bind("<Control-MouseWheel>", self._on_ctrl_mousewheel)
+        self.canvas.bind("<Prior>", lambda _e: self.canvas.yview_scroll(-1, "pages"))
+        self.canvas.bind("<Next>", lambda _e: self.canvas.yview_scroll(1, "pages"))
+        self.canvas.bind("<Up>", lambda _e: self.canvas.yview_scroll(-3, "units"))
+        self.canvas.bind("<Down>", lambda _e: self.canvas.yview_scroll(3, "units"))
         self.canvas.bind("<Button-1>", self._on_mouse_down)
         self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
@@ -257,39 +277,48 @@ class ReaderPanel(ctk.CTkFrame):
         self.zoom = max(0.5, min(4.0, zoom))
         self.reading_mode = reading_mode
         self.canvas.configure(bg="#141526" if reading_mode == "dark" else COLORS["bg"])
+
+        self._render_gen += 1
+        self._page_photos.clear()
+        self._pending_renders.clear()
+        self._drawn_pages.clear()
+        self._drawn_rendered.clear()
+        self._overlay_photos.clear()
+        self._word_boxes_cache.clear()
         self._selected_annot_id = None
+        self._selected_word_page = None
         self._selected_word_rects.clear()
         self._selected_text = ""
         self._search_matches.clear()
+        self._tts_page = None
         self._tts_rects.clear()
-        self._word_boxes = []
+
         if doc is None:
+            self._page_layouts.clear()
             self.canvas.delete("all")
             return
-        self.request_render()
 
-    def goto_page(self, page_num: int) -> None:
+        self._rebuild_layout()
+        self._scroll_to_page_offset(self.current_page)
+        self.redraw_canvas()
+
+    def goto_page(self, page_num: int, y_pdf_offset: Optional[float] = None) -> None:
         if self.doc is None:
             return
         target = max(0, min(page_num, self.doc.page_count - 1))
-        if target == self.current_page and self._base_pil is not None:
-            return
-
-        old_img = self._base_pil
-        direction = 1 if target >= self.current_page else -1
         self._close_inline_editor(commit=True)
-        self.current_page = target
-        self._selected_annot_id = None
-        self._selected_word_rects.clear()
-        self._selected_text = ""
-        self._tts_rects.clear()
-        self._word_boxes = []
-        self.canvas.yview_moveto(0.0)
 
-        if self.split_flip_enabled and old_img is not None:
-            self._render_with_page_flip(old_img, direction)
+        old_key = (self.current_page, int(round(self.zoom * 100)), self.reading_mode)
+        old_entry = self._page_photos.get(old_key)
+        direction = 1 if target >= self.current_page else -1
+
+        self.current_page = target
+        self._scroll_to_page_offset(target, y_pdf_offset=y_pdf_offset)
+
+        if self.split_flip_enabled and old_entry is not None and y_pdf_offset is None:
+            self._render_with_page_flip(old_entry[0], target, direction)
         else:
-            self.request_render()
+            self.redraw_canvas()
 
         if self.on_page_changed:
             self.on_page_changed(self.current_page)
@@ -306,20 +335,22 @@ class ReaderPanel(ctk.CTkFrame):
         clamped = round(max(0.5, min(4.0, new_zoom)), 2)
         if abs(clamped - self.zoom) < 0.005:
             return
+
+        anchor_page = self.current_page
         if not smooth:
             self.zoom = clamped
-            self.request_render()
-            if self.on_zoom_changed:
-                self.on_zoom_changed(self.zoom)
+            self._after_zoom_changed(anchor_page)
             return
 
         start = self.zoom
-        steps = 5
+        steps = 4
 
         def step(i: int) -> None:
             t = i / steps
             self.zoom = round(start + (clamped - start) * t, 2)
-            self.request_render()
+            self._rebuild_layout()
+            self._scroll_to_page_offset(anchor_page)
+            self.redraw_canvas()
             if i < steps:
                 self.after(18, lambda: step(i + 1))
             elif self.on_zoom_changed:
@@ -327,10 +358,21 @@ class ReaderPanel(ctk.CTkFrame):
 
         step(1)
 
+    def _after_zoom_changed(self, anchor_page: int) -> None:
+        self._render_gen += 1
+        self._pending_renders.clear()
+        self._rebuild_layout()
+        self._scroll_to_page_offset(anchor_page)
+        self.redraw_canvas()
+        if self.on_zoom_changed:
+            self.on_zoom_changed(self.zoom)
+
     def set_reading_mode(self, mode: str) -> None:
         self.reading_mode = mode
         self.canvas.configure(bg="#141526" if mode == "dark" else COLORS["bg"])
-        self.request_render()
+        self._render_gen += 1
+        self._pending_renders.clear()
+        self.redraw_canvas()
 
     def apply_cursor(self) -> None:
         spec = resolve_tool_cursor(self.tool_state.active_tool, self.canvas)
@@ -339,65 +381,240 @@ class ReaderPanel(ctk.CTkFrame):
         except Exception:
             self.canvas.configure(cursor="arrow")
 
+    def request_render(self) -> None:
+        """Refresh layout & visible pages (used after structural edits, undo/redo, or resize)."""
+        if self.doc is None:
+            return
+        self._render_gen += 1
+        self._pending_renders.clear()
+        self._page_photos.clear()
+        self._word_boxes_cache.clear()
+        self._rebuild_layout()
+        self.redraw_canvas()
+
+    # ------------------------------------------------------------------
+    # Virtual Page Layout & Scroll Tracking
+    # ------------------------------------------------------------------
+    def _rebuild_layout(self) -> None:
+        self._page_layouts.clear()
+        if self.doc is None:
+            self._total_scroll_w = 1
+            self._total_scroll_h = 1
+            self.canvas.configure(scrollregion=(0, 0, 1, 1))
+            return
+
+        cw = max(200, self.canvas.winfo_width())
+        y = float(PAGE_PAD)
+        max_w = cw
+
+        for pno in range(self.doc.page_count):
+            pw_pt, ph_pt = self.doc.get_page_size(pno)
+            w_px = max(1, int(round(pw_pt * self.zoom)))
+            h_px = max(1, int(round(ph_pt * self.zoom)))
+            ox = max(float(PAGE_PAD), (cw - w_px) / 2.0)
+            self._page_layouts.append((ox, y, w_px, h_px))
+            max_w = max(max_w, w_px + PAGE_PAD * 2)
+            y += h_px + PAGE_GAP
+
+        total_h = max(int(y - PAGE_GAP + PAGE_PAD), self.canvas.winfo_height(), 1)
+        self._total_scroll_w = int(max_w)
+        self._total_scroll_h = int(total_h)
+        self.canvas.configure(scrollregion=(0, 0, self._total_scroll_w, self._total_scroll_h))
+
+    def _scroll_to_page_offset(self, page_num: int, y_pdf_offset: Optional[float] = None) -> None:
+        if not (0 <= page_num < len(self._page_layouts)):
+            return
+        _, oy, _, _ = self._page_layouts[page_num]
+        target_y = oy - 14.0
+        if y_pdf_offset is not None:
+            vh = max(1, self.canvas.winfo_height())
+            target_y = oy + y_pdf_offset * self.zoom - vh * 0.35
+        frac = max(0.0, min(1.0, target_y / max(1, self._total_scroll_h)))
+        self.canvas.yview_moveto(frac)
+
+    def _on_vscroll(self, *args) -> None:
+        self.canvas.yview(*args)
+        self._schedule_scroll_sync()
+
+    def _on_canvas_yscroll(self, first: str, last: str) -> None:
+        self.v_scroll.set(first, last)
+        self._schedule_scroll_sync()
+
+    def _schedule_scroll_sync(self) -> None:
+        if self._scroll_check_pending or self.doc is None:
+            return
+        self._scroll_check_pending = True
+        self.after(16, self._process_scroll_sync)
+
+    def _process_scroll_sync(self) -> None:
+        self._scroll_check_pending = False
+        if self.doc is None or not self._page_layouts or self._flip_animating:
+            return
+
+        vis = self._get_visible_pages(margin=120)
+        best = self._detect_primary_visible_page()
+        if best is not None and best != self.current_page:
+            self.current_page = best
+            if self.on_page_changed:
+                self.on_page_changed(best)
+
+        # Only redraw canvas if new pages entered viewport or unrendered pages need queuing
+        zoom_pct = int(round(self.zoom * 100))
+        needs_redraw = set(vis) != self._drawn_pages
+        if not needs_redraw:
+            for pno in vis:
+                key = (pno, zoom_pct, self.reading_mode)
+                if key in self._page_photos and pno not in self._drawn_rendered:
+                    needs_redraw = True
+                    break
+        if needs_redraw:
+            self.redraw_canvas()
+        else:
+            self._queue_missing_visible_pages(vis)
+
+    def _get_visible_pages(self, margin: int = 80) -> List[int]:
+        if not self._page_layouts:
+            return []
+        y0 = self.canvas.canvasy(0) - margin
+        ch = max(200, self.canvas.winfo_height())
+        y1 = self.canvas.canvasy(ch) + margin
+
+        # Binary search starting page for fast 1000-page PDFs
+        lo, hi = 0, len(self._page_layouts) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            _, oy, _, h = self._page_layouts[mid]
+            if oy + h < y0:
+                lo = mid + 1
+            else:
+                hi = mid
+
+        vis: List[int] = []
+        for idx in range(lo, len(self._page_layouts)):
+            _, oy, _, h = self._page_layouts[idx]
+            if oy > y1:
+                break
+            if oy + h >= y0:
+                vis.append(idx)
+        return vis or [min(self.current_page, len(self._page_layouts) - 1)]
+
+    def _detect_primary_visible_page(self) -> Optional[int]:
+        if not self._page_layouts:
+            return None
+        ch = max(1, self.canvas.winfo_height())
+        vt = self.canvas.canvasy(0)
+        vb = self.canvas.canvasy(ch)
+        best_p: Optional[int] = None
+        best_overlap = -1.0
+        for idx in self._get_visible_pages(margin=0):
+            _, oy, _, h = self._page_layouts[idx]
+            overlap = min(vb, oy + h) - max(vt, oy)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_p = idx
+        return best_p
+
     # ------------------------------------------------------------------
     # Background Rendering & Page Flip Animation
     # ------------------------------------------------------------------
-    def request_render(self) -> None:
+    def _queue_missing_visible_pages(self, vis_pages: List[int]) -> None:
         if self.doc is None:
             return
         doc = self.doc
-        pno = self.current_page
         zoom = self.zoom
+        zoom_pct = int(round(zoom * 100))
         mode = self.reading_mode
-        self._render_gen += 1
         gen = self._render_gen
 
-        def worker() -> None:
-            try:
-                img = doc.render_page(pno, zoom=zoom, reading_mode=mode)
-                words = doc.get_word_boxes(pno)
-                # Pre-warm adjacent pages into 5-page cache quietly
-                for neighbor in (pno - 1, pno + 1):
-                    if 0 <= neighbor < doc.page_count and gen == self._render_gen:
+        # Visible pages + 1 lookahead below/above
+        targets = list(vis_pages)
+        if vis_pages:
+            nxt = vis_pages[-1] + 1
+            prv = vis_pages[0] - 1
+            if nxt < doc.page_count:
+                targets.append(nxt)
+            if prv >= 0:
+                targets.append(prv)
+
+        for pno in targets:
+            key = (pno, zoom_pct, mode)
+            if key in self._page_photos or key in self._pending_renders:
+                continue
+            self._pending_renders.add(key)
+
+            def worker(p=pno, k=key) -> None:
+                try:
+                    if gen != self._render_gen or doc._doc.is_closed:
+                        self._pending_renders.discard(k)
+                        return
+                    img = doc.render_page(p, zoom=zoom, reading_mode=mode)
+                    words = doc.get_word_boxes(p)
+                    if gen == self._render_gen:
                         try:
-                            doc.render_page(neighbor, zoom=zoom, reading_mode=mode)
-                        except Exception:
+                            self.after(0, lambda: self._on_page_rendered(p, k, img, words, gen))
+                        except RuntimeError:
                             pass
-                if gen == self._render_gen:
-                    try:
-                        self.after(0, lambda: self._apply_rendered_page(img, words, gen))
-                    except RuntimeError:
-                        pass
-            except Exception as exc:
-                if "main loop" not in str(exc):
-                    logger.exception("Page render failed: %s", exc)
+                except Exception as exc:
+                    self._pending_renders.discard(k)
+                    msg = str(exc)
+                    if "main loop" not in msg and "document closed" not in msg:
+                        logger.exception("Page render failed for p.%s: %s", p + 1, exc)
 
-        self._render_executor.submit(worker)
+            self._render_executor.submit(worker)
 
-    def _render_with_page_flip(self, old_img: Image.Image, direction: int) -> None:
+    def _on_page_rendered(
+        self,
+        page_num: int,
+        key: Tuple[int, int, str],
+        img: Image.Image,
+        words: List[Tuple[float, float, float, float, str]],
+        gen: int,
+    ) -> None:
+        self._pending_renders.discard(key)
+        if gen != self._render_gen or not self.winfo_exists():
+            return
+
+        photo = ImageTk.PhotoImage(img)
+        self._page_photos[key] = (img, photo)
+        self._page_photos.move_to_end(key)
+        while len(self._page_photos) > MAX_TK_PHOTO_CACHE:
+            self._page_photos.popitem(last=False)
+
+        self._word_boxes_cache[page_num] = words
+        if len(self._word_boxes_cache) > 12:
+            for k in list(self._word_boxes_cache.keys())[:-12]:
+                self._word_boxes_cache.pop(k, None)
+
+        if page_num in self._get_visible_pages(margin=120):
+            self.redraw_canvas()
+
+    def _render_with_page_flip(self, old_img: Image.Image, target_page: int, direction: int) -> None:
         """Feature 6: Smooth CSS-style page turn animation via Pillow frame interpolation."""
         if self.doc is None:
             return
         doc = self.doc
-        pno = self.current_page
         zoom = self.zoom
         mode = self.reading_mode
-        self._render_gen += 1
         gen = self._render_gen
 
         def worker() -> None:
             try:
-                new_img = doc.render_page(pno, zoom=zoom, reading_mode=mode)
-                words = doc.get_word_boxes(pno)
+                new_img = doc.render_page(target_page, zoom=zoom, reading_mode=mode)
+                words = doc.get_word_boxes(target_page)
                 if gen == self._render_gen:
                     try:
-                        self.after(0, lambda: self._play_flip_frames(old_img, new_img, words, direction, gen))
+                        self.after(
+                            0,
+                            lambda: self._play_flip_frames(
+                                old_img, new_img, words, target_page, direction, gen
+                            ),
+                        )
                     except RuntimeError:
                         pass
             except Exception as exc:
                 logger.warning("Flip render failed: %s", exc)
                 try:
-                    self.after(0, self.request_render)
+                    self.after(0, self.redraw_canvas)
                 except RuntimeError:
                     pass
 
@@ -408,30 +625,32 @@ class ReaderPanel(ctk.CTkFrame):
         old_img: Image.Image,
         new_img: Image.Image,
         words: List[Tuple[float, float, float, float, str]],
+        target_page: int,
         direction: int,
         gen: int,
     ) -> None:
         if gen != self._render_gen or not self.winfo_exists():
             return
+        if not (0 <= target_page < len(self._page_layouts)):
+            self.redraw_canvas()
+            return
+
+        ox, oy, _, _ = self._page_layouts[target_page]
         w, h = new_img.size
         old_resized = old_img.resize((w, h), Image.Resampling.BILINEAR) if old_img.size != (w, h) else old_img
-
         total_frames = 8
         self._flip_animating = True
-        self._compute_page_origin(w, h)
 
         def draw_frame(idx: int) -> None:
             if gen != self._render_gen or not self.winfo_exists():
                 self._flip_animating = False
                 return
             t = idx / total_frames
-            # First half folds old page toward spine; second half unfolds new page
             frame = Image.new("RGB", (w, h), (26, 26, 46))
             if t < 0.5:
                 prog = 1.0 - (t * 2.0)
                 fold_w = max(2, int(w * prog))
                 sliced = old_resized.resize((fold_w, h), Image.Resampling.BILINEAR)
-                # Subtle page-curl shadow
                 shade = int(45 * (1.0 - prog))
                 if shade > 0:
                     overlay = Image.new("RGB", (fold_w, h), (0, 0, 0))
@@ -449,168 +668,201 @@ class ReaderPanel(ctk.CTkFrame):
 
             self._flip_photo = ImageTk.PhotoImage(frame)
             self.canvas.delete("all")
-            self.canvas.create_image(self._page_ox, self._page_oy, anchor="nw", image=self._flip_photo)
+            self.canvas.create_image(ox, oy, anchor="nw", image=self._flip_photo)
             if idx < total_frames:
                 self.after(16, lambda: draw_frame(idx + 1))
             else:
                 self._flip_animating = False
-                self._apply_rendered_page(new_img, words, gen)
+                key = (target_page, int(round(self.zoom * 100)), self.reading_mode)
+                self._on_page_rendered(target_page, key, new_img, words, gen)
 
         draw_frame(1)
 
-    def _compute_page_origin(self, img_w: int, img_h: int) -> None:
-        cw = max(1, self.canvas.winfo_width())
-        ch = max(1, self.canvas.winfo_height())
-        pad = 24
-        self._page_w_px = img_w
-        self._page_h_px = img_h
-        self._page_ox = max(pad, (cw - img_w) / 2.0)
-        self._page_oy = max(pad, (ch - img_h) / 2.0) if img_h + pad * 2 < ch else pad
-        scroll_w = max(cw, img_w + pad * 2)
-        scroll_h = max(ch, img_h + pad * 2)
-        self.canvas.configure(scrollregion=(0, 0, scroll_w, scroll_h))
-
-    def _apply_rendered_page(
-        self,
-        img: Image.Image,
-        words: List[Tuple[float, float, float, float, str]],
-        gen: int,
-    ) -> None:
-        if gen != self._render_gen or not self.winfo_exists():
-            return
-        self._base_pil = img
-        self._word_boxes = words
-        self._page_photo = ImageTk.PhotoImage(img)
-        self._compute_page_origin(img.width, img.height)
-        self.redraw_canvas()
-
     def _on_canvas_configure(self, _event=None) -> None:
-        if self._base_pil is not None and not self._flip_animating:
-            self._compute_page_origin(self._base_pil.width, self._base_pil.height)
+        if self.doc is not None and not self._flip_animating:
+            anchor = self.current_page
+            self._rebuild_layout()
+            self._scroll_to_page_offset(anchor)
             self.redraw_canvas()
 
     # ------------------------------------------------------------------
-    # Coordinate Transforms
+    # Multi-page Coordinate Transforms
     # ------------------------------------------------------------------
-    def _canvas_to_pdf(self, cx: float, cy: float) -> Tuple[float, float]:
-        canvas_x = self.canvas.canvasx(cx)
-        canvas_y = self.canvas.canvasy(cy)
-        return ((canvas_x - self._page_ox) / self.zoom, (canvas_y - self._page_oy) / self.zoom)
+    def _canvas_to_pdf_page(self, cx_ev: float, cy_ev: float) -> Tuple[int, float, float]:
+        canvas_x = self.canvas.canvasx(cx_ev)
+        canvas_y = self.canvas.canvasy(cy_ev)
+        if not self._page_layouts:
+            return (0, 0.0, 0.0)
 
-    def _pdf_to_canvas(self, px: float, py: float) -> Tuple[float, float]:
-        return (self._page_ox + px * self.zoom, self._page_oy + py * self.zoom)
+        best_p = self.current_page
+        best_dist = float("inf")
+        for idx, (ox, oy, _, h_px) in enumerate(self._page_layouts):
+            if oy <= canvas_y <= oy + h_px:
+                best_p = idx
+                break
+            dist = min(abs(canvas_y - oy), abs(canvas_y - (oy + h_px)))
+            if dist < best_dist:
+                best_dist = dist
+                best_p = idx
+
+        ox, oy, _, _ = self._page_layouts[best_p]
+        return (best_p, (canvas_x - ox) / self.zoom, (canvas_y - oy) / self.zoom)
+
+    def _canvas_to_pdf_for_page(self, cx_ev: float, cy_ev: float, page_num: int) -> Tuple[float, float]:
+        canvas_x = self.canvas.canvasx(cx_ev)
+        canvas_y = self.canvas.canvasy(cy_ev)
+        if 0 <= page_num < len(self._page_layouts):
+            ox, oy, _, _ = self._page_layouts[page_num]
+            return ((canvas_x - ox) / self.zoom, (canvas_y - oy) / self.zoom)
+        return (0.0, 0.0)
+
+    def _pdf_to_canvas(self, page_num: int, px: float, py: float) -> Tuple[float, float]:
+        if 0 <= page_num < len(self._page_layouts):
+            ox, oy, _, _ = self._page_layouts[page_num]
+            return (ox + px * self.zoom, oy + py * self.zoom)
+        return (px * self.zoom, py * self.zoom)
 
     # ------------------------------------------------------------------
-    # Redraw Page + RGBA Overlay (Highlights/Filled Shapes) + Vector Annotations
+    # Redraw Visible Pages + RGBA Overlays + Vector Annotations
     # ------------------------------------------------------------------
     def redraw_canvas(self) -> None:
-        if self._page_photo is None or self.doc is None or self._flip_animating:
+        if self.doc is None or not self._page_layouts or self._flip_animating:
             return
+
         self.canvas.delete("all")
         self._embedded_photos.clear()
+        self._overlay_photos.clear()
 
-        ox, oy = self._page_ox, self._page_oy
-        pw, ph = self._page_w_px, self._page_h_px
+        vis_pages = self._get_visible_pages(margin=120)
+        self._drawn_pages = set(vis_pages)
+        self._drawn_rendered = set()
 
-        # Drop shadow & crisp page border behind PDF page
-        self.canvas.create_rectangle(
-            ox + 5, oy + 5, ox + pw + 5, oy + ph + 5,
-            fill="#0b0c16", outline="", tags="shadow",
+        zoom_pct = int(round(self.zoom * 100))
+        paper_bg = {"dark": "#1e1e2e", "sepia": "#f4ecd8", "light": "#ffffff"}.get(
+            self.reading_mode, "#1e1e2e"
         )
-        # Base rendered PDF page
-        self.canvas.create_image(ox, oy, anchor="nw", image=self._page_photo, tags="page")
         border_col = "#2e3554" if self.reading_mode == "dark" else COLORS["border"]
-        self.canvas.create_rectangle(
-            ox - 1, oy - 1, ox + pw + 1, oy + ph + 1,
-            outline=border_col, width=1, tags="page_border",
-        )
 
-        # Build true-alpha RGBA overlay for highlights, filled shapes, search & text selection
-        annots = self.doc.annotations.get_page_annotations(self.current_page)
-        overlay = Image.new("RGBA", (max(1, pw), max(1, ph)), (0, 0, 0, 0))
-        odraw = ImageDraw.Draw(overlay, "RGBA")
-        has_rgba = False
+        for pno in vis_pages:
+            ox, oy, pw, ph = self._page_layouts[pno]
 
-        # Search highlights
-        for idx, (pno, r) in enumerate(self._search_matches):
-            if pno != self.current_page:
-                continue
-            has_rgba = True
-            is_active = idx == self._search_index
-            fill = (255, 152, 0, 130) if is_active else (255, 235, 59, 110)
-            odraw.rectangle(
-                [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                fill=fill,
+            # Shadow behind PDF page
+            self.canvas.create_rectangle(
+                ox + 5, oy + 5, ox + pw + 5, oy + ph + 5,
+                fill="#0b0c16", outline="", tags=("shadow", f"p_{pno}"),
             )
 
-        # Text selection blue highlights
-        for r in self._selected_word_rects:
-            has_rgba = True
-            odraw.rectangle(
-                [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                fill=(66, 165, 245, 95),
+            key = (pno, zoom_pct, self.reading_mode)
+            entry = self._page_photos.get(key)
+            if entry is not None:
+                self._page_photos.move_to_end(key)
+                self._drawn_rendered.add(pno)
+                self.canvas.create_image(ox, oy, anchor="nw", image=entry[1], tags=("page", f"p_{pno}"))
+            else:
+                # Instant crisp placeholder so 60fps scroll never stalls
+                self.canvas.create_rectangle(
+                    ox, oy, ox + pw, oy + ph,
+                    fill=paper_bg, outline="", tags=("placeholder", f"p_{pno}"),
+                )
+                self.canvas.create_text(
+                    ox + pw / 2,
+                    oy + ph / 2,
+                    text=f"Loading page {pno + 1}...",
+                    fill=COLORS["text_secondary"],
+                    font=font_body(),
+                )
+
+            self.canvas.create_rectangle(
+                ox - 1, oy - 1, ox + pw + 1, oy + ph + 1,
+                outline=border_col, width=1, tags=("page_border", f"p_{pno}"),
             )
 
-        # TTS active sentence highlights
-        for r in self._tts_rects:
-            has_rgba = True
-            odraw.rectangle(
-                [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                fill=(233, 69, 96, 85),
-            )
+            # Build RGBA overlay for this page
+            annots = self.doc.annotations.get_page_annotations(pno)
+            overlay = Image.new("RGBA", (max(1, pw), max(1, ph)), (0, 0, 0, 0))
+            odraw = ImageDraw.Draw(overlay, "RGBA")
+            has_rgba = False
 
-        # Highlight & filled shape RGBA annotations
-        for item in annots:
-            if isinstance(item, HighlightAnnot):
+            for idx, (m_pno, r) in enumerate(self._search_matches):
+                if m_pno != pno:
+                    continue
                 has_rgba = True
-                rgba = hex_to_rgba_int(item.color, item.opacity)
-                for r in item.rects:
-                    odraw.rectangle(
-                        [
-                            min(r[0], r[2]) * self.zoom,
-                            min(r[1], r[3]) * self.zoom,
-                            max(r[0], r[2]) * self.zoom,
-                            max(r[1], r[3]) * self.zoom,
-                        ],
-                        fill=rgba,
-                    )
-            elif isinstance(item, ShapeAnnot) and item.fill_color and item.fill_opacity > 0.01:
-                if item.shape_type in ("rect", "ellipse"):
+                is_active = idx == self._search_index
+                fill = (255, 152, 0, 130) if is_active else (255, 235, 59, 110)
+                odraw.rectangle(
+                    [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
+                    fill=fill,
+                )
+
+            if self._selected_word_page == pno:
+                for r in self._selected_word_rects:
                     has_rgba = True
-                    rgba = hex_to_rgba_int(item.fill_color, item.fill_opacity)
-                    box = [
-                        min(item.x0, item.x1) * self.zoom,
-                        min(item.y0, item.y1) * self.zoom,
-                        max(item.x0, item.x1) * self.zoom,
-                        max(item.y0, item.y1) * self.zoom,
-                    ]
-                    if item.shape_type == "rect":
-                        odraw.rectangle(box, fill=rgba)
-                    else:
-                        odraw.ellipse(box, fill=rgba)
+                    odraw.rectangle(
+                        [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
+                        fill=(66, 165, 245, 95),
+                    )
 
-        if has_rgba:
-            self._overlay_photo = ImageTk.PhotoImage(overlay)
-            self.canvas.create_image(ox, oy, anchor="nw", image=self._overlay_photo, tags="overlay")
+            if self._tts_page == pno:
+                for r in self._tts_rects:
+                    has_rgba = True
+                    odraw.rectangle(
+                        [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
+                        fill=(233, 69, 96, 85),
+                    )
 
-        # Draw crisp vector / widget annotations on top
-        for item in annots:
-            self._draw_annotation_item(item)
+            for item in annots:
+                if isinstance(item, HighlightAnnot):
+                    has_rgba = True
+                    rgba = hex_to_rgba_int(item.color, item.opacity)
+                    for r in item.rects:
+                        odraw.rectangle(
+                            [
+                                min(r[0], r[2]) * self.zoom,
+                                min(r[1], r[3]) * self.zoom,
+                                max(r[0], r[2]) * self.zoom,
+                                max(r[1], r[3]) * self.zoom,
+                            ],
+                            fill=rgba,
+                        )
+                elif isinstance(item, ShapeAnnot) and item.fill_color and item.fill_opacity > 0.01:
+                    if item.shape_type in ("rect", "ellipse"):
+                        has_rgba = True
+                        rgba = hex_to_rgba_int(item.fill_color, item.fill_opacity)
+                        box = [
+                            min(item.x0, item.x1) * self.zoom,
+                            min(item.y0, item.y1) * self.zoom,
+                            max(item.x0, item.x1) * self.zoom,
+                            max(item.y0, item.y1) * self.zoom,
+                        ]
+                        if item.shape_type == "rect":
+                            odraw.rectangle(box, fill=rgba)
+                        else:
+                            odraw.ellipse(box, fill=rgba)
 
-        # Draw selection bounding box + resize handles
-        if self._selected_annot_id:
-            sel = self.doc.annotations.get_by_id(self._selected_annot_id)
-            if sel and sel.page == self.current_page:
-                self._draw_selection_handles(sel)
+            if has_rgba:
+                o_photo = ImageTk.PhotoImage(overlay)
+                self._overlay_photos[pno] = o_photo
+                self.canvas.create_image(ox, oy, anchor="nw", image=o_photo, tags="overlay")
+
+            for item in annots:
+                self._draw_annotation_item(item)
+
+            if self._selected_annot_id:
+                sel = self.doc.annotations.get_by_id(self._selected_annot_id)
+                if sel and sel.page == pno:
+                    self._draw_selection_handles(sel)
+
+        self._queue_missing_visible_pages(vis_pages)
 
     def _draw_annotation_item(self, item: AnyAnnotation) -> None:
         z = self.zoom
+        pno = item.page
         if isinstance(item, PenStrokeAnnot):
             if len(item.points) >= 2:
                 smoothed = smooth_bezier_points(item.points, steps_per_segment=5)
                 flat: List[float] = []
                 for px, py in smoothed:
-                    cx, cy = self._pdf_to_canvas(px, py)
+                    cx, cy = self._pdf_to_canvas(pno, px, py)
                     flat.extend((cx, cy))
                 self.canvas.create_line(
                     *flat,
@@ -622,8 +874,8 @@ class ReaderPanel(ctk.CTkFrame):
                 )
 
         elif isinstance(item, ShapeAnnot):
-            x0, y0 = self._pdf_to_canvas(item.x0, item.y0)
-            x1, y1 = self._pdf_to_canvas(item.x1, item.y1)
+            x0, y0 = self._pdf_to_canvas(pno, item.x0, item.y0)
+            x1, y1 = self._pdf_to_canvas(pno, item.x1, item.y1)
             w = max(1.0, item.stroke_width * z)
             if item.shape_type == "rect":
                 self.canvas.create_rectangle(
@@ -654,13 +906,13 @@ class ReaderPanel(ctk.CTkFrame):
                 resized = pil.resize((tw, th), Image.Resampling.LANCZOS)
                 photo = ImageTk.PhotoImage(resized)
                 self._embedded_photos.append(photo)
-                cx, cy = self._pdf_to_canvas(item.x, item.y)
+                cx, cy = self._pdf_to_canvas(pno, item.x, item.y)
                 self.canvas.create_image(cx, cy, anchor="nw", image=photo)
             except Exception as exc:
                 logger.warning("Failed rendering embedded image: %s", exc)
 
         elif isinstance(item, TextBoxAnnot):
-            cx, cy = self._pdf_to_canvas(item.x, item.y)
+            cx, cy = self._pdf_to_canvas(pno, item.x, item.y)
             style_parts = []
             if item.bold:
                 style_parts.append("bold")
@@ -680,7 +932,7 @@ class ReaderPanel(ctk.CTkFrame):
             )
 
         elif isinstance(item, StickyNoteAnnot):
-            cx, cy = self._pdf_to_canvas(item.x, item.y)
+            cx, cy = self._pdf_to_canvas(pno, item.x, item.y)
             if item.collapsed:
                 sz = item.ICON_SIZE * z
                 self.canvas.create_rectangle(
@@ -692,7 +944,6 @@ class ReaderPanel(ctk.CTkFrame):
             else:
                 w = item.width * z
                 h = item.height * z
-                # Sticky note header + body
                 self.canvas.create_rectangle(
                     cx, cy, cx + w, cy + h,
                     fill="#FFF9C4", outline="#FBC02D", width=2,
@@ -719,8 +970,8 @@ class ReaderPanel(ctk.CTkFrame):
 
     def _draw_selection_handles(self, item: AnyAnnotation) -> None:
         x0, y0, x1, y1 = item.bounding_box()
-        cx0, cy0 = self._pdf_to_canvas(x0, y0)
-        cx1, cy1 = self._pdf_to_canvas(x1, y1)
+        cx0, cy0 = self._pdf_to_canvas(item.page, x0, y0)
+        cx1, cy1 = self._pdf_to_canvas(item.page, x1, y1)
         self.canvas.create_rectangle(
             cx0 - 2, cy0 - 2, cx1 + 2, cy1 + 2,
             outline="#4fc3f7", width=1.5, dash=(4, 3),
@@ -734,7 +985,7 @@ class ReaderPanel(ctk.CTkFrame):
                 )
 
     # ------------------------------------------------------------------
-    # Mouse & Tool Interactions
+    # Mouse & Tool Interactions (Across Any Page)
     # ------------------------------------------------------------------
     def _on_mouse_down(self, event: tk.Event) -> None:
         if self.on_focus_gained:
@@ -744,17 +995,21 @@ class ReaderPanel(ctk.CTkFrame):
         if self.doc is None:
             return
 
-        # Commit any active inline editor if clicking outside
         self._close_inline_editor(commit=True)
 
-        px, py = self._canvas_to_pdf(event.x, event.y)
+        pno, px, py = self._canvas_to_pdf_page(event.x, event.y)
+        self._interact_page = pno
+        if pno != self.current_page:
+            self.current_page = pno
+            if self.on_page_changed:
+                self.on_page_changed(pno)
+
         tool = self.tool_state.active_tool
 
         if tool == "arrow":
-            # Check resize handles of currently selected image/shape first
             if self._selected_annot_id:
                 sel = self.doc.annotations.get_by_id(self._selected_annot_id)
-                if sel and sel.page == self.current_page and isinstance(sel, (ImageAnnot, ShapeAnnot)):
+                if sel and sel.page == pno and isinstance(sel, (ImageAnnot, ShapeAnnot)):
                     corner = self._hit_resize_corner(sel, event.x, event.y)
                     if corner:
                         self._drag_mode = "resize_annot"
@@ -763,7 +1018,7 @@ class ReaderPanel(ctk.CTkFrame):
                         self._drag_start_pdf = (px, py)
                         return
 
-            hit = self.doc.annotations.find_topmost_at(self.current_page, px, py)
+            hit = self.doc.annotations.find_topmost_at(pno, px, py)
             if hit is not None:
                 self._selected_annot_id = hit.id
                 if isinstance(hit, StickyNoteAnnot):
@@ -771,7 +1026,6 @@ class ReaderPanel(ctk.CTkFrame):
                         hit.collapsed = False
                         self.doc.push_undo_state()
                     else:
-                        # Clicking top-right collapse zone collapses note
                         bx0, by0, bx1, _ = hit.bounding_box()
                         if px >= bx1 - 24 and py <= by0 + 22:
                             hit.collapsed = True
@@ -780,9 +1034,8 @@ class ReaderPanel(ctk.CTkFrame):
                 self.redraw_canvas()
                 return
 
-            # Collapse any expanded sticky notes when clicking empty page
             collapsed_any = False
-            for a in self.doc.annotations.get_page_annotations(self.current_page):
+            for a in self.doc.annotations.get_page_annotations(pno):
                 if isinstance(a, StickyNoteAnnot) and not a.collapsed:
                     a.collapsed = True
                     collapsed_any = True
@@ -795,8 +1048,11 @@ class ReaderPanel(ctk.CTkFrame):
             return
 
         if tool == "select":
+            if pno not in self._word_boxes_cache:
+                self._word_boxes_cache[pno] = self.doc.get_word_boxes(pno)
             self._drag_mode = "select_text"
             self._drag_start_pdf = (px, py)
+            self._selected_word_page = pno
             self._selected_word_rects.clear()
             self._selected_text = ""
             self.redraw_canvas()
@@ -816,15 +1072,15 @@ class ReaderPanel(ctk.CTkFrame):
         if tool == "eraser":
             self._drag_mode = "erase"
             self._eraser_dirty = False
-            self._perform_erase(px, py)
+            self._perform_erase(pno, px, py)
             return
 
         if tool == "text":
-            self._create_or_edit_textbox(px, py)
+            self._create_or_edit_textbox(pno, px, py)
             return
 
         if tool == "sticky":
-            note = StickyNoteAnnot(page=self.current_page, x=px, y=py, text="", collapsed=False)
+            note = StickyNoteAnnot(page=pno, x=px, y=py, text="", collapsed=False)
             self.doc.annotations.add(note)
             self._selected_annot_id = note.id
             self.doc.push_undo_state()
@@ -843,20 +1099,23 @@ class ReaderPanel(ctk.CTkFrame):
     def _on_mouse_drag(self, event: tk.Event) -> None:
         if self.doc is None or not self._drag_mode:
             return
-        px, py = self._canvas_to_pdf(event.x, event.y)
+        pno = self._interact_page
+        px, py = self._canvas_to_pdf_for_page(event.x, event.y, pno)
         cx, cy = self.canvas.canvasx(event.x), self.canvas.canvasy(event.y)
 
         if self._drag_mode == "pan":
             self.canvas.scan_dragto(event.x, event.y, gain=1)
+            self._schedule_scroll_sync()
             return
 
         if self._drag_mode == "move_annot" and self._selected_annot_id:
             sel = self.doc.annotations.get_by_id(self._selected_annot_id)
             if sel is None:
                 return
-            dx = px - self._drag_start_pdf[0]
-            dy = py - self._drag_start_pdf[1]
-            self._drag_start_pdf = (px, py)
+            px_s, py_s = self._canvas_to_pdf_for_page(event.x, event.y, sel.page)
+            dx = px_s - self._drag_start_pdf[0]
+            dy = py_s - self._drag_start_pdf[1]
+            self._drag_start_pdf = (px_s, py_s)
             self._move_annotation(sel, dx, dy)
             self.redraw_canvas()
             return
@@ -865,19 +1124,22 @@ class ReaderPanel(ctk.CTkFrame):
             sel = self.doc.annotations.get_by_id(self._selected_annot_id)
             if sel is None:
                 return
-            self._resize_annotation(sel, px, py)
+            px_s, py_s = self._canvas_to_pdf_for_page(event.x, event.y, sel.page)
+            self._resize_annotation(sel, px_s, py_s)
             self.redraw_canvas()
             return
 
         if self._drag_mode == "select_text":
+            words = self._word_boxes_cache.get(pno, [])
             x0, y0 = min(self._drag_start_pdf[0], px), min(self._drag_start_pdf[1], py)
             x1, y1 = max(self._drag_start_pdf[0], px), max(self._drag_start_pdf[1], py)
             chosen_rects = []
             chosen_words = []
-            for wx0, wy0, wx1, wy1, word in self._word_boxes:
+            for wx0, wy0, wx1, wy1, word in words:
                 if wx1 >= x0 and wx0 <= x1 and wy1 >= y0 and wy0 <= y1:
                     chosen_rects.append((wx0, wy0, wx1, wy1))
                     chosen_words.append(word)
+            self._selected_word_page = pno
             self._selected_word_rects = chosen_rects
             self._selected_text = " ".join(chosen_words)
             self.redraw_canvas()
@@ -898,7 +1160,7 @@ class ReaderPanel(ctk.CTkFrame):
         if self._drag_mode == "draw_pen":
             last_x, last_y = self._pen_points_pdf[-1]
             if abs(px - last_x) + abs(py - last_y) >= 1.2:
-                lcx, lcy = self._pdf_to_canvas(last_x, last_y)
+                lcx, lcy = self._pdf_to_canvas(pno, last_x, last_y)
                 self._pen_points_pdf.append((px, py))
                 self.canvas.create_line(
                     lcx, lcy, cx, cy,
@@ -911,7 +1173,8 @@ class ReaderPanel(ctk.CTkFrame):
             return
 
         if self._drag_mode == "erase":
-            self._perform_erase(px, py)
+            ep, epx, epy = self._canvas_to_pdf_page(event.x, event.y)
+            self._perform_erase(ep, epx, epy)
             return
 
         if self._drag_mode == "draw_shape":
@@ -941,7 +1204,8 @@ class ReaderPanel(ctk.CTkFrame):
             self.canvas.delete(self._temp_canvas_item)
             self._temp_canvas_item = None
 
-        px, py = self._canvas_to_pdf(event.x, event.y)
+        pno = self._interact_page
+        px, py = self._canvas_to_pdf_for_page(event.x, event.y, pno)
 
         if mode in ("move_annot", "resize_annot"):
             self.doc.annotations.dirty = True
@@ -954,7 +1218,7 @@ class ReaderPanel(ctk.CTkFrame):
             sx, sy = self._drag_start_pdf
             if abs(px - sx) > 3 and abs(py - sy) > 3:
                 hl = HighlightAnnot(
-                    page=self.current_page,
+                    page=pno,
                     rects=[(min(sx, px), min(sy, py), max(sx, px), max(sy, py))],
                     color=self.tool_state.highlight_color,
                     opacity=0.40,
@@ -969,7 +1233,7 @@ class ReaderPanel(ctk.CTkFrame):
         if mode == "draw_pen":
             if len(self._pen_points_pdf) >= 2:
                 stroke = PenStrokeAnnot(
-                    page=self.current_page,
+                    page=pno,
                     points=list(self._pen_points_pdf),
                     color=self.tool_state.pen_color,
                     width=float(self.tool_state.pen_width),
@@ -993,7 +1257,7 @@ class ReaderPanel(ctk.CTkFrame):
             sx, sy = self._drag_start_pdf
             if abs(px - sx) > 3 or abs(py - sy) > 3:
                 shape = ShapeAnnot(
-                    page=self.current_page,
+                    page=pno,
                     shape_type=self.tool_state.shape_type,
                     x0=sx,
                     y0=sy,
@@ -1014,8 +1278,8 @@ class ReaderPanel(ctk.CTkFrame):
     def _on_double_click(self, event: tk.Event) -> None:
         if self.doc is None:
             return
-        px, py = self._canvas_to_pdf(event.x, event.y)
-        hit = self.doc.annotations.find_topmost_at(self.current_page, px, py)
+        pno, px, py = self._canvas_to_pdf_page(event.x, event.y)
+        hit = self.doc.annotations.find_topmost_at(pno, px, py)
         if isinstance(hit, TextBoxAnnot):
             self._open_textbox_editor(hit)
         elif isinstance(hit, StickyNoteAnnot):
@@ -1023,11 +1287,11 @@ class ReaderPanel(ctk.CTkFrame):
             self.redraw_canvas()
             self._open_sticky_editor(hit)
 
-    def _perform_erase(self, px: float, py: float) -> None:
+    def _perform_erase(self, pno: int, px: float, py: float) -> None:
         if self.doc is None:
             return
         radius = self.tool_state.eraser_size / max(0.5, self.zoom)
-        removed = self.doc.annotations.erase_at(self.current_page, px, py, radius=radius)
+        removed = self.doc.annotations.erase_at(pno, px, py, radius=radius)
         if removed:
             self._eraser_dirty = True
             if self._selected_annot_id in {r.id for r in removed}:
@@ -1048,15 +1312,18 @@ class ReaderPanel(ctk.CTkFrame):
         elif isinstance(item, PenStrokeAnnot):
             item.points = [(p[0] + dx, p[1] + dy) for p in item.points]
 
-    def _hit_resize_corner(self, item: AnyAnnotation, canvas_x_ev: float, canvas_y_ev: float) -> Optional[str]:
+    def _hit_resize_corner(
+        self, item: AnyAnnotation, canvas_x_ev: float, canvas_y_ev: float
+    ) -> Optional[str]:
         cx = self.canvas.canvasx(canvas_x_ev)
         cy = self.canvas.canvasy(canvas_y_ev)
         x0, y0, x1, y1 = item.bounding_box()
+        pno = item.page
         corners = {
-            "nw": self._pdf_to_canvas(x0, y0),
-            "ne": self._pdf_to_canvas(x1, y0),
-            "sw": self._pdf_to_canvas(x0, y1),
-            "se": self._pdf_to_canvas(x1, y1),
+            "nw": self._pdf_to_canvas(pno, x0, y0),
+            "ne": self._pdf_to_canvas(pno, x1, y0),
+            "sw": self._pdf_to_canvas(pno, x0, y1),
+            "se": self._pdf_to_canvas(pno, x1, y1),
         }
         for name, (hx, hy) in corners.items():
             if abs(cx - hx) <= 9 and abs(cy - hy) <= 9:
@@ -1077,7 +1344,6 @@ class ReaderPanel(ctk.CTkFrame):
             ny1 = max(py, oy0 + 12)
 
         if isinstance(item, ImageAnnot):
-            # Proportional resize
             orig_w = max(1.0, ox1 - ox0)
             orig_h = max(1.0, oy1 - oy0)
             aspect = orig_w / orig_h
@@ -1137,15 +1403,15 @@ class ReaderPanel(ctk.CTkFrame):
     # ------------------------------------------------------------------
     # Inline Editors for Side Text & Sticky Notes
     # ------------------------------------------------------------------
-    def _create_or_edit_textbox(self, px: float, py: float) -> None:
+    def _create_or_edit_textbox(self, pno: int, px: float, py: float) -> None:
         if self.doc is None:
             return
-        hit = self.doc.annotations.find_topmost_at(self.current_page, px, py)
+        hit = self.doc.annotations.find_topmost_at(pno, px, py)
         if isinstance(hit, TextBoxAnnot):
             self._open_textbox_editor(hit)
             return
         tb = TextBoxAnnot(
-            page=self.current_page,
+            page=pno,
             x=px,
             y=py,
             text="",
@@ -1162,7 +1428,7 @@ class ReaderPanel(ctk.CTkFrame):
 
     def _open_textbox_editor(self, tb: TextBoxAnnot, is_new: bool = False) -> None:
         self._close_inline_editor(commit=True)
-        cx, cy = self._pdf_to_canvas(tb.x, tb.y)
+        cx, cy = self._pdf_to_canvas(tb.page, tb.x, tb.y)
         txt = tk.Text(
             self.canvas,
             width=24,
@@ -1206,7 +1472,7 @@ class ReaderPanel(ctk.CTkFrame):
 
     def _open_sticky_editor(self, note: StickyNoteAnnot) -> None:
         self._close_inline_editor(commit=True)
-        cx, cy = self._pdf_to_canvas(note.x, note.y)
+        cx, cy = self._pdf_to_canvas(note.page, note.x, note.y)
         frame = tk.Frame(self.canvas, bg="#FFF59D", bd=2, relief="ridge")
         head = tk.Frame(frame, bg="#FFEE58")
         head.pack(fill="x")
@@ -1277,8 +1543,11 @@ class ReaderPanel(ctk.CTkFrame):
         if event.state & 0x0004:
             self._on_ctrl_mousewheel(event)
             return
-        delta = -1 if event.delta > 0 else 1
-        self.canvas.yview_scroll(delta * 3, "units")
+        steps = int(round(-event.delta / 40))
+        if steps == 0:
+            steps = -1 if event.delta > 0 else 1
+        self.canvas.yview_scroll(steps, "units")
+        self._schedule_scroll_sync()
 
     def _on_ctrl_mousewheel(self, event: tk.Event) -> None:
         step = 0.1 if event.delta > 0 else -0.1
@@ -1297,12 +1566,19 @@ class ReaderPanel(ctk.CTkFrame):
     def _on_right_click(self, event: tk.Event) -> None:
         if self.doc is None:
             return
+        pno, _, _ = self._canvas_to_pdf_page(event.x, event.y)
         self._ctx_menu.delete(0, "end")
         if self._selected_text:
-            self._ctx_menu.add_command(label="Copy Selected Text (Ctrl+C)", command=self.copy_selected_text)
+            self._ctx_menu.add_command(
+                label="Copy Selected Text (Ctrl+C)", command=self.copy_selected_text
+            )
         if self.on_ai_summarize:
-            label = "Summarize with AI (Selection)" if self._selected_text else "Summarize Page with AI"
-            text_to_sum = self._selected_text or self.doc.get_page_text(self.current_page)
+            label = (
+                "Summarize with AI (Selection)"
+                if self._selected_text
+                else f"Summarize Page {pno + 1} with AI"
+            )
+            text_to_sum = self._selected_text or self.doc.get_page_text(pno)
             is_sel = bool(self._selected_text)
             self._ctx_menu.add_command(
                 label=label,
@@ -1311,8 +1587,8 @@ class ReaderPanel(ctk.CTkFrame):
         if self.on_export_page_image:
             self._ctx_menu.add_separator()
             self._ctx_menu.add_command(
-                label="Export Current Page as Image...",
-                command=lambda: self.on_export_page_image(self.current_page),
+                label=f"Export Page {pno + 1} as Image...",
+                command=lambda p=pno: self.on_export_page_image(p),
             )
         try:
             self._ctx_menu.tk_popup(event.x_root, event.y_root)
@@ -1367,11 +1643,8 @@ class ReaderPanel(ctk.CTkFrame):
     def _jump_to_search_match(self) -> None:
         total = len(self._search_matches)
         self.search_count_lbl.configure(text=f"{self._search_index + 1} of {total}")
-        page_num, _ = self._search_matches[self._search_index]
-        if page_num != self.current_page:
-            self.goto_page(page_num)
-        else:
-            self.redraw_canvas()
+        page_num, rect = self._search_matches[self._search_index]
+        self.goto_page(page_num, y_pdf_offset=rect[1])
 
     # ------------------------------------------------------------------
     # Bengali Translation Panel & TTS Sentence Highlight
@@ -1405,7 +1678,9 @@ class ReaderPanel(ctk.CTkFrame):
         if self.doc is None:
             return
         if not sentence:
+            self._tts_page = None
             self._tts_rects.clear()
         else:
+            self._tts_page = self.current_page
             self._tts_rects = self.doc.search_phrase_rects(self.current_page, sentence)
         self.redraw_canvas()
