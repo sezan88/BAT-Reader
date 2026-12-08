@@ -274,6 +274,7 @@ class ImageAnnot:
     width: float
     height: float
     image_bytes: bytes
+    visible: bool = True
     id: str = field(default_factory=_new_id)
     kind: str = "image"
 
@@ -507,18 +508,64 @@ class AnnotationManager:
         return None
 
     def erase_at(self, page_num: int, px: float, py: float, radius: float = 8.0) -> List[AnyAnnotation]:
-        """Remove all annotations on page_num intersecting (px, py) within radius."""
+        """Remove or split annotations on page_num intersecting (px, py) within radius."""
         annots = self._pages.get(page_num, [])
         if not annots:
             return []
         kept: List[AnyAnnotation] = []
         removed: List[AnyAnnotation] = []
+        changed = False
+
         for a in annots:
-            if a.contains_point(px, py, tolerance=radius):
+            if isinstance(a, PenStrokeAnnot):
+                eff_r = radius + a.width * 0.5
+                if not a.contains_point(px, py, tolerance=radius):
+                    kept.append(a)
+                    continue
+                # Subdivide sparse segments without exponential Bezier multiplication
+                dense_pts: List[Tuple[float, float]] = [a.points[0]]
+                max_step = max(2.5, eff_r * 0.5)
+                for i in range(len(a.points) - 1):
+                    p1, p2 = a.points[i], a.points[i + 1]
+                    seg_len = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+                    if seg_len > max_step:
+                        steps = min(40, int(math.ceil(seg_len / max_step)))
+                        for s in range(1, steps):
+                            t = s / steps
+                            dense_pts.append((p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t))
+                    if math.hypot(p2[0] - dense_pts[-1][0], p2[1] - dense_pts[-1][1]) >= 1.0:
+                        dense_pts.append(p2)
+
+                # Split stroke into contiguous segments outside the eraser circle
+                changed = True
                 removed.append(a)
+                segments: List[List[Tuple[float, float]]] = []
+                current: List[Tuple[float, float]] = []
+                for pt in dense_pts:
+                    if math.hypot(pt[0] - px, pt[1] - py) > eff_r:
+                        current.append(pt)
+                    else:
+                        if len(current) >= 2:
+                            segments.append(current)
+                        current = []
+                if len(current) >= 2:
+                    segments.append(current)
+                for seg in segments:
+                    kept.append(
+                        PenStrokeAnnot(
+                            page=a.page,
+                            points=seg,
+                            color=a.color,
+                            width=a.width,
+                        )
+                    )
+            elif a.contains_point(px, py, tolerance=radius):
+                removed.append(a)
+                changed = True
             else:
                 kept.append(a)
-        if removed:
+
+        if changed:
             if kept:
                 self._pages[page_num] = kept
             else:

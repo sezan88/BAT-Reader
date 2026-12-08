@@ -65,12 +65,13 @@ def apply_reading_mode(
         L = 0.5 * (cmax + cmin)
 
         # If the PDF page itself is already dark-themed (e.g. dark slides), keep it dark
-        if float(np.median(L)) < 0.38:
+        L_sub = L[::4, ::4]
+        if float(np.median(L_sub)) < 0.38:
             dimmed = np.clip(orig_arr * 0.90 + (12.0 / 255.0) * 0.10, 0.0, 1.0)
             return Image.fromarray((dimmed * 255.0).astype(np.uint8), mode="RGB")
 
         # Adaptive paper white-point normalization (handles off-white / scanned pages)
-        p95 = float(np.percentile(L, 95))
+        p95 = float(np.percentile(L_sub, 95))
         if 0.72 < p95 < 0.995:
             rgb = np.clip(orig_arr * (1.0 / p95), 0.0, 1.0)
             r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
@@ -198,6 +199,12 @@ class PDFDocumentWrapper:
         with self._lock:
             self._cache.clear()
 
+    def invalidate_page_cache(self, page_num: int) -> None:
+        with self._lock:
+            keys = [k for k in self._cache if k[0] == page_num]
+            for k in keys:
+                self._cache.pop(k, None)
+
     def _load_embedded_annotations(self) -> None:
         with self._lock:
             try:
@@ -225,7 +232,7 @@ class PDFDocumentWrapper:
                 self._redo_stack.clear()
             else:
                 self._undo_stack.append(state)
-                if len(self._undo_stack) > 40:
+                if len(self._undo_stack) > 51:
                     self._undo_stack.pop(0)
                 self._redo_stack.clear()
 
@@ -489,8 +496,16 @@ class PDFDocumentWrapper:
                 fd, tmp_path = tempfile.mkstemp(suffix=".pdf", dir=target_dir)
                 os.close(fd)
                 try:
-                    out_doc.save(tmp_path, garbage=3, deflate=True)
+                    out_doc.save(tmp_path, garbage=4, deflate=True)
                     out_doc.close()
+                    # Verify temp file is a valid readable PDF before replacing original
+                    verify_doc = pymupdf.open(tmp_path)
+                    try:
+                        if verify_doc.page_count <= 0:
+                            raise PDFStudioError("Saved PDF verification failed: 0 pages.")
+                    finally:
+                        verify_doc.close()
+
                     if target == self.file_path:
                         self._doc.close()
                     try:

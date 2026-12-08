@@ -748,6 +748,9 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def _save_doc(self, doc: PDFDocumentWrapper, output_path: Optional[str] = None) -> bool:
         try:
             saved_path = doc.save(output_path=output_path, create_backup=True)
+            doc.invalidate_cache()
+            if self.split_view.active_panel.doc is doc:
+                self.split_view.active_panel.request_render()
             self.set_status_message(f"Saved '{os.path.basename(saved_path)}' (backup created).")
             return True
         except PermissionError as exc:
@@ -1218,8 +1221,11 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if doc is not None:
             self.page_lbl.configure(text=f"Page {panel.current_page + 1} of {doc.page_count}")
             self.zoom_lbl.configure(text=f"Zoom: {int(round(panel.zoom * 100))}%")
-            stats = self.storage.get_reading_stats(doc.file_hash)
-            total_sec = (stats["total_seconds"] if stats else 0) + self.tracker._pending_seconds
+            if getattr(self, "_cached_stats_hash", None) != doc.file_hash:
+                stats = self.storage.get_reading_stats(doc.file_hash)
+                self._cached_stats_hash = doc.file_hash
+                self._cached_base_seconds = stats["total_seconds"] if stats else 0
+            total_sec = getattr(self, "_cached_base_seconds", 0) + self.tracker.session_seconds
             self.read_time_lbl.configure(text=f"⏱ {format_duration(total_sec)}")
         else:
             self.page_lbl.configure(text="No PDF open")

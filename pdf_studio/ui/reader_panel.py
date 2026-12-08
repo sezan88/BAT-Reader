@@ -31,7 +31,7 @@ logger = logging.getLogger("pdf_studio.reader_panel")
 
 PAGE_GAP = 18
 PAGE_PAD = 24
-MAX_TK_PHOTO_CACHE = 9
+MAX_TK_PHOTO_CACHE = 15
 
 
 class ReaderPanel(ctk.CTkFrame):
@@ -106,6 +106,7 @@ class ReaderPanel(ctk.CTkFrame):
         self._flip_animating: bool = False
         self._flip_photo: Optional[ImageTk.PhotoImage] = None
         self._scroll_check_pending: bool = False
+        self._configure_after_id: Optional[str] = None
 
         self._build_ui()
 
@@ -201,6 +202,8 @@ class ReaderPanel(ctk.CTkFrame):
         self.canvas.bind("<Up>", lambda _e: self.canvas.yview_scroll(-3, "units"))
         self.canvas.bind("<Down>", lambda _e: self.canvas.yview_scroll(3, "units"))
         self.canvas.bind("<Button-1>", self._on_mouse_down)
+        self.canvas.bind("<Motion>", self._on_mouse_motion)
+        self.canvas.bind("<Leave>", lambda _e: self.canvas.delete("eraser_ring"))
         self.canvas.bind("<B1-Motion>", self._on_mouse_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
@@ -375,6 +378,8 @@ class ReaderPanel(ctk.CTkFrame):
         self.redraw_canvas()
 
     def apply_cursor(self) -> None:
+        if self.tool_state.active_tool != "eraser":
+            self.canvas.delete("eraser_ring")
         spec = resolve_tool_cursor(self.tool_state.active_tool, self.canvas)
         try:
             self.canvas.configure(cursor=spec)
@@ -679,6 +684,17 @@ class ReaderPanel(ctk.CTkFrame):
         draw_frame(1)
 
     def _on_canvas_configure(self, _event=None) -> None:
+        if self.doc is None or self._flip_animating:
+            return
+        if self._configure_after_id is not None:
+            try:
+                self.after_cancel(self._configure_after_id)
+            except Exception:
+                pass
+        self._configure_after_id = self.after(60, self._apply_configure)
+
+    def _apply_configure(self) -> None:
+        self._configure_after_id = None
         if self.doc is not None and not self._flip_animating:
             anchor = self.current_page
             self._rebuild_layout()
@@ -777,69 +793,72 @@ class ReaderPanel(ctk.CTkFrame):
                 outline=border_col, width=1, tags=("page_border", f"p_{pno}"),
             )
 
-            # Build RGBA overlay for this page
+            # Build RGBA overlay only if this page actually has alpha-blended items
             annots = self.doc.annotations.get_page_annotations(pno)
-            overlay = Image.new("RGBA", (max(1, pw), max(1, ph)), (0, 0, 0, 0))
-            odraw = ImageDraw.Draw(overlay, "RGBA")
-            has_rgba = False
+            has_search = any(m_pno == pno for m_pno, _ in self._search_matches)
+            has_sel = self._selected_word_page == pno and bool(self._selected_word_rects)
+            has_tts = self._tts_page == pno and bool(self._tts_rects)
+            has_alpha_annot = any(
+                isinstance(a, HighlightAnnot)
+                or (isinstance(a, ShapeAnnot) and a.fill_color and a.fill_opacity > 0.01 and a.shape_type in ("rect", "ellipse"))
+                for a in annots
+            )
 
-            for idx, (m_pno, r) in enumerate(self._search_matches):
-                if m_pno != pno:
-                    continue
-                has_rgba = True
-                is_active = idx == self._search_index
-                fill = (255, 152, 0, 130) if is_active else (255, 235, 59, 110)
-                odraw.rectangle(
-                    [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                    fill=fill,
-                )
+            if has_search or has_sel or has_tts or has_alpha_annot:
+                overlay = Image.new("RGBA", (max(1, pw), max(1, ph)), (0, 0, 0, 0))
+                odraw = ImageDraw.Draw(overlay, "RGBA")
 
-            if self._selected_word_page == pno:
-                for r in self._selected_word_rects:
-                    has_rgba = True
+                for idx, (m_pno, r) in enumerate(self._search_matches):
+                    if m_pno != pno:
+                        continue
+                    is_active = idx == self._search_index
+                    fill = (255, 152, 0, 130) if is_active else (255, 235, 59, 110)
                     odraw.rectangle(
                         [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                        fill=(66, 165, 245, 95),
+                        fill=fill,
                     )
 
-            if self._tts_page == pno:
-                for r in self._tts_rects:
-                    has_rgba = True
-                    odraw.rectangle(
-                        [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                        fill=(233, 69, 96, 85),
-                    )
-
-            for item in annots:
-                if isinstance(item, HighlightAnnot):
-                    has_rgba = True
-                    rgba = hex_to_rgba_int(item.color, item.opacity)
-                    for r in item.rects:
+                if has_sel:
+                    for r in self._selected_word_rects:
                         odraw.rectangle(
-                            [
-                                min(r[0], r[2]) * self.zoom,
-                                min(r[1], r[3]) * self.zoom,
-                                max(r[0], r[2]) * self.zoom,
-                                max(r[1], r[3]) * self.zoom,
-                            ],
-                            fill=rgba,
+                            [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
+                            fill=(66, 165, 245, 95),
                         )
-                elif isinstance(item, ShapeAnnot) and item.fill_color and item.fill_opacity > 0.01:
-                    if item.shape_type in ("rect", "ellipse"):
-                        has_rgba = True
-                        rgba = hex_to_rgba_int(item.fill_color, item.fill_opacity)
-                        box = [
-                            min(item.x0, item.x1) * self.zoom,
-                            min(item.y0, item.y1) * self.zoom,
-                            max(item.x0, item.x1) * self.zoom,
-                            max(item.y0, item.y1) * self.zoom,
-                        ]
-                        if item.shape_type == "rect":
-                            odraw.rectangle(box, fill=rgba)
-                        else:
-                            odraw.ellipse(box, fill=rgba)
 
-            if has_rgba:
+                if has_tts:
+                    for r in self._tts_rects:
+                        odraw.rectangle(
+                            [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
+                            fill=(233, 69, 96, 85),
+                        )
+
+                for item in annots:
+                    if isinstance(item, HighlightAnnot):
+                        rgba = hex_to_rgba_int(item.color, item.opacity)
+                        for r in item.rects:
+                            odraw.rectangle(
+                                [
+                                    min(r[0], r[2]) * self.zoom,
+                                    min(r[1], r[3]) * self.zoom,
+                                    max(r[0], r[2]) * self.zoom,
+                                    max(r[1], r[3]) * self.zoom,
+                                ],
+                                fill=rgba,
+                            )
+                    elif isinstance(item, ShapeAnnot) and item.fill_color and item.fill_opacity > 0.01:
+                        if item.shape_type in ("rect", "ellipse"):
+                            rgba = hex_to_rgba_int(item.fill_color, item.fill_opacity)
+                            box = [
+                                min(item.x0, item.x1) * self.zoom,
+                                min(item.y0, item.y1) * self.zoom,
+                                max(item.x0, item.x1) * self.zoom,
+                                max(item.y0, item.y1) * self.zoom,
+                            ]
+                            if item.shape_type == "rect":
+                                odraw.rectangle(box, fill=rgba)
+                            else:
+                                odraw.ellipse(box, fill=rgba)
+
                 o_photo = ImageTk.PhotoImage(overlay)
                 self._overlay_photos[pno] = o_photo
                 self.canvas.create_image(ox, oy, anchor="nw", image=o_photo, tags="overlay")
@@ -859,7 +878,11 @@ class ReaderPanel(ctk.CTkFrame):
         pno = item.page
         if isinstance(item, PenStrokeAnnot):
             if len(item.points) >= 2:
-                smoothed = smooth_bezier_points(item.points, steps_per_segment=5)
+                smoothed = (
+                    smooth_bezier_points(item.points, steps_per_segment=4)
+                    if len(item.points) <= 300
+                    else item.points
+                )
                 flat: List[float] = []
                 for px, py in smoothed:
                     cx, cy = self._pdf_to_canvas(pno, px, py)
@@ -899,6 +922,8 @@ class ReaderPanel(ctk.CTkFrame):
                 )
 
         elif isinstance(item, ImageAnnot):
+            if not getattr(item, "visible", True):
+                return
             try:
                 pil = Image.open(io.BytesIO(item.image_bytes)).convert("RGBA")
                 tw = max(4, int(round(item.width * z)))
@@ -987,6 +1012,33 @@ class ReaderPanel(ctk.CTkFrame):
     # ------------------------------------------------------------------
     # Mouse & Tool Interactions (Across Any Page)
     # ------------------------------------------------------------------
+    def _is_point_over_text(self, pno: int, px: float, py: float, pad: float = 3.0) -> bool:
+        if self.doc is None:
+            return False
+        if pno not in self._word_boxes_cache:
+            self._word_boxes_cache[pno] = self.doc.get_word_boxes(pno)
+        for wx0, wy0, wx1, wy1, _ in self._word_boxes_cache[pno]:
+            if (wx0 - pad) <= px <= (wx1 + pad) and (wy0 - pad) <= py <= (wy1 + pad):
+                return True
+        return False
+
+    def _on_mouse_motion(self, event: tk.Event) -> None:
+        if self.doc is None or self._drag_mode is not None:
+            return
+        if self.tool_state.active_tool == "eraser":
+            self._draw_eraser_ring(event.x, event.y)
+            return
+        self.canvas.delete("eraser_ring")
+        if self.tool_state.active_tool != "arrow":
+            return
+        pno, px, py = self._canvas_to_pdf_page(event.x, event.y)
+        if self.doc.annotations.find_topmost_at(pno, px, py) is not None:
+            self.canvas.configure(cursor="hand2")
+        elif self._is_point_over_text(pno, px, py):
+            self.canvas.configure(cursor="xterm")
+        else:
+            self.canvas.configure(cursor="arrow")
+
     def _on_mouse_down(self, event: tk.Event) -> None:
         if self.on_focus_gained:
             self.on_focus_gained(self)
@@ -1043,6 +1095,15 @@ class ReaderPanel(ctk.CTkFrame):
             if collapsed_any:
                 self.redraw_canvas()
 
+            if self._is_point_over_text(pno, px, py):
+                self._drag_mode = "select_text"
+                self._drag_start_pdf = (px, py)
+                self._selected_word_page = pno
+                self._selected_word_rects.clear()
+                self._selected_text = ""
+                self.redraw_canvas()
+                return
+
             self._drag_mode = "pan"
             self.canvas.scan_mark(event.x, event.y)
             return
@@ -1072,7 +1133,9 @@ class ReaderPanel(ctk.CTkFrame):
         if tool == "eraser":
             self._drag_mode = "erase"
             self._eraser_dirty = False
+            self._last_erase_pdf = (pno, px, py)
             self._perform_erase(pno, px, py)
+            self._draw_eraser_ring(event.x, event.y)
             return
 
         if tool == "text":
@@ -1174,7 +1237,22 @@ class ReaderPanel(ctk.CTkFrame):
 
         if self._drag_mode == "erase":
             ep, epx, epy = self._canvas_to_pdf_page(event.x, event.y)
-            self._perform_erase(ep, epx, epy)
+            lpno, lpx, lpy = getattr(self, "_last_erase_pdf", (ep, epx, epy))
+            any_erased = False
+            if lpno == ep:
+                dist = ((epx - lpx) ** 2 + (epy - lpy) ** 2) ** 0.5
+                step = max(2.0, (self.tool_state.eraser_size / max(0.5, self.zoom)) * 0.5)
+                steps = min(25, max(1, int(dist / step)))
+                for i in range(1, steps + 1):
+                    t = i / steps
+                    if self._perform_erase(ep, lpx + (epx - lpx) * t, lpy + (epy - lpy) * t, redraw=False):
+                        any_erased = True
+            else:
+                any_erased = self._perform_erase(ep, epx, epy, redraw=False)
+            if any_erased:
+                self.redraw_canvas()
+            self._last_erase_pdf = (ep, epx, epy)
+            self._draw_eraser_ring(event.x, event.y)
             return
 
         if self._drag_mode == "draw_shape":
@@ -1247,6 +1325,7 @@ class ReaderPanel(ctk.CTkFrame):
             return
 
         if mode == "erase":
+            self.canvas.delete("eraser_ring")
             if self._eraser_dirty:
                 self.doc.push_undo_state()
                 if self.on_annotations_changed:
@@ -1287,16 +1366,30 @@ class ReaderPanel(ctk.CTkFrame):
             self.redraw_canvas()
             self._open_sticky_editor(hit)
 
-    def _perform_erase(self, pno: int, px: float, py: float) -> None:
+    def _draw_eraser_ring(self, ev_x: float, ev_y: float) -> None:
+        self.canvas.delete("eraser_ring")
+        cx = self.canvas.canvasx(ev_x)
+        cy = self.canvas.canvasy(ev_y)
+        r = max(4.0, float(self.tool_state.eraser_size))
+        self.canvas.create_oval(
+            cx - r, cy - r, cx + r, cy + r,
+            outline="#e94560", width=1.5, dash=(3, 2), tags="eraser_ring",
+        )
+
+    def _perform_erase(self, pno: int, px: float, py: float, redraw: bool = True) -> bool:
         if self.doc is None:
-            return
-        radius = self.tool_state.eraser_size / max(0.5, self.zoom)
+            return False
+        radius = float(self.tool_state.eraser_size) / max(0.5, self.zoom)
         removed = self.doc.annotations.erase_at(pno, px, py, radius=radius)
         if removed:
             self._eraser_dirty = True
             if self._selected_annot_id in {r.id for r in removed}:
                 self._selected_annot_id = None
-            self.redraw_canvas()
+            self.doc.invalidate_page_cache(pno)
+            if redraw:
+                self.redraw_canvas()
+            return True
+        return False
 
     def _move_annotation(self, item: AnyAnnotation, dx: float, dy: float) -> None:
         if isinstance(item, (TextBoxAnnot, ImageAnnot, StickyNoteAnnot)):
@@ -1368,6 +1461,7 @@ class ReaderPanel(ctk.CTkFrame):
         removed = self.doc.annotations.remove_by_id(self._selected_annot_id)
         self._selected_annot_id = None
         if removed:
+            self.doc.invalidate_page_cache(removed.page)
             self.doc.push_undo_state()
             self.redraw_canvas()
             if self.on_annotations_changed:

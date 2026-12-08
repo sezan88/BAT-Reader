@@ -1,4 +1,4 @@
-"""Background Bengali translation using lazy-loaded googletrans==4.0.0rc1."""
+"""Background Bengali translation using lazy-loaded deep-translator (GoogleTranslator)."""
 
 from __future__ import annotations
 
@@ -45,6 +45,7 @@ def translate_to_bengali_async(
     timeout_seconds: float = 15.0,
 ) -> None:
     """Translate text to Bengali ('bn') in a background thread."""
+    _ = timeout_seconds
     cleaned = (text or "").strip()
     if not cleaned:
         on_error("No text available on this page to translate.")
@@ -52,16 +53,15 @@ def translate_to_bengali_async(
 
     def worker() -> None:
         try:
-            import httpx
-            from googletrans import Translator
+            from deep_translator import GoogleTranslator
 
-            translator = Translator(timeout=httpx.Timeout(timeout_seconds))
+            translator = GoogleTranslator(source="auto", target="bn")
             chunks = _chunk_text(cleaned)
             translated_parts: List[str] = []
             for chunk in chunks:
-                res = translator.translate(chunk, dest="bn")
-                if res and res.text:
-                    translated_parts.append(res.text)
+                res = translator.translate(chunk)
+                if res:
+                    translated_parts.append(str(res))
             output = "\n\n".join(translated_parts).strip()
             if not output:
                 raise RuntimeError("Empty translation returned from Google Translate.")
