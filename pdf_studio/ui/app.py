@@ -78,6 +78,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.geometry("1380x860")
         self.minsize(980, 620)
         self.configure(fg_color=COLORS["bg"])
+        self._apply_app_icon()
 
         # Core services
         self.storage = StorageManager()
@@ -123,7 +124,28 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.cloud_sync.flush_offline_queue_async(
             on_status=lambda s: self.after(0, lambda: self._set_sync_status(s))
         )
+        self.ai_service.initialize_from_vault_async(
+            on_done=lambda _ok: self.after(0, self.right_sidebar._refresh_key_banner)
+        )
         self.protocol("WM_DELETE_WINDOW", self._on_app_close)
+
+    def _apply_app_icon(self) -> None:
+        icons_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "icons"
+        )
+        ico_path = os.path.join(icons_dir, "logo.ico")
+        png_path = os.path.join(icons_dir, "logo.png")
+        try:
+            if os.path.isfile(ico_path):
+                self.iconbitmap(ico_path)
+            if os.path.isfile(png_path):
+                with Image.open(png_path) as im:
+                    self._app_icon_photo = ImageTk.PhotoImage(
+                        im.resize((64, 64), Image.Resampling.LANCZOS)
+                    )
+                self.iconphoto(True, self._app_icon_photo)
+        except Exception as exc:
+            logger.warning("Could not set app icon: %s", exc)
 
     # ------------------------------------------------------------------
     # Main Layout Construction
@@ -235,6 +257,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             get_page_text_cb=self._get_active_page_text,
             on_jump_to_page=lambda p: self.split_view.active_panel.goto_page(p),
             on_open_settings=self.open_settings_dialog,
+            get_selected_text_cb=lambda: self.split_view.active_panel._selected_text,
         )
         self.right_sidebar.pack(side="right", fill="y")
 
@@ -360,12 +383,28 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         hero = ctk.CTkFrame(self.home_frame, fg_color="transparent")
         hero.pack(fill="x", padx=36, pady=(28, 14))
 
+        brand_row = ctk.CTkFrame(hero, fg_color="transparent")
+        brand_row.pack(anchor="w")
+        png_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "assets",
+            "icons",
+            "logo.png",
+        )
+        if os.path.isfile(png_path):
+            try:
+                with Image.open(png_path) as im:
+                    logo_ctk = ctk.CTkImage(light_image=im, dark_image=im, size=(52, 52))
+                ctk.CTkLabel(brand_row, image=logo_ctk, text="").pack(side="left", padx=(0, 12))
+            except Exception:
+                pass
+
         ctk.CTkLabel(
-            hero,
+            brand_row,
             text="PDF Studio",
             font=("Segoe UI", 26, "bold"),
             text_color=COLORS["text_primary"],
-        ).pack(anchor="w")
+        ).pack(side="left")
         ctk.CTkLabel(
             hero,
             text="Drop any PDF file anywhere on this window, or pick a recent document below.",
@@ -2117,13 +2156,39 @@ class SettingsDialog(_BaseModal):
             scroll, "Auto-Save Interval (min)", str(s.get("auto_save_interval_min", 5))
         )
 
-        # Encrypted OpenAI API Key
-        ctk.CTkLabel(scroll, text="AI Assistant (Encrypted Vault)", font=font_heading()).pack(
-            anchor="w", padx=12, pady=(14, 6)
+        # Encrypted Gemini API Key
+        ctk.CTkLabel(scroll, text="AI Settings (Gemini)", font=font_heading()).pack(
+            anchor="w", padx=12, pady=(14, 4)
         )
-        self.api_entry = self._row_entry(
-            scroll, "OpenAI API Key", self.ai_service.get_api_key(), show="*"
+        ctk.CTkLabel(
+            scroll,
+            text="Gemini API Key (Free — get from aistudio.google.com)",
+            font=font_body(),
+            text_color=COLORS["text_secondary"],
+        ).pack(anchor="w", padx=12, pady=(0, 4))
+
+        gem_row = ctk.CTkFrame(scroll, fg_color="transparent")
+        gem_row.pack(fill="x", padx=12, pady=4)
+        self.api_entry = ctk.CTkEntry(gem_row, font=font_body(), show="*")
+        self.api_entry.insert(0, self.ai_service.get_api_key())
+        self.api_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        self.gem_connect_btn = ctk.CTkButton(
+            gem_row,
+            text="Save & Connect",
+            width=118,
+            fg_color=COLORS["accent"],
+            hover_color=COLORS["accent_hover"],
+            font=font_body(bold=True),
+            command=self._connect_gemini,
         )
+        self.gem_connect_btn.pack(side="right")
+
+        init_status = "🟢 Connected" if self.ai_service.is_ready() else "🔴 Not connected"
+        self.gem_status_lbl = ctk.CTkLabel(
+            scroll, text=init_status, font=font_body(bold=True)
+        )
+        self.gem_status_lbl.pack(anchor="w", padx=12, pady=(0, 6))
 
         # Google Drive
         ctk.CTkLabel(scroll, text="Google Drive Sync", font=font_heading()).pack(
@@ -2216,6 +2281,33 @@ class SettingsDialog(_BaseModal):
                 on_error=lambda err: self.after(0, lambda: messagebox.showerror("OAuth Error", err)),
             )
 
+    def _connect_gemini(self) -> None:
+        key = self.api_entry.get().strip()
+        if not key:
+            self.gem_status_lbl.configure(text="🔴 Not connected")
+            messagebox.showwarning("Gemini API", "Please enter a Gemini API key.")
+            return
+        self.gem_status_lbl.configure(text="🟡 Connecting...")
+        self.gem_connect_btn.configure(state="disabled")
+
+        def on_res(ok: bool) -> None:
+            def ui_done() -> None:
+                if not self.winfo_exists():
+                    return
+                self.gem_connect_btn.configure(state="normal")
+                if ok:
+                    self.gem_status_lbl.configure(text="🟢 Connected")
+                else:
+                    self.gem_status_lbl.configure(text="🔴 Invalid key")
+                    messagebox.showerror(
+                        "Gemini Connection Failed",
+                        "Could not connect with that Gemini API key. Please check the key and your internet connection.",
+                    )
+
+            self.after(0, ui_done)
+
+        self.ai_service.connect_and_save_async(key, on_res)
+
     def _save(self) -> None:
         try:
             zoom_pct = max(50, min(400, int(self.zoom_entry.get().strip())))
@@ -2242,6 +2334,5 @@ class SettingsDialog(_BaseModal):
                 "auto_sync_enabled": self.autosync_var.get(),
             }
         )
-        self.ai_service.set_api_key(self.api_entry.get().strip())
         self.on_applied()
         self.destroy()

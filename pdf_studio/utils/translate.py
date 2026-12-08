@@ -1,10 +1,12 @@
-"""Background Bengali translation using lazy-loaded deep-translator (GoogleTranslator)."""
+"""Background Bengali translation: Gemini AI primary, deep-translator fallback."""
 
 from __future__ import annotations
 
 import logging
 import threading
 from typing import Callable, List
+
+from utils import ai_client
 
 logger = logging.getLogger("pdf_studio.translate")
 
@@ -44,7 +46,7 @@ def translate_to_bengali_async(
     on_error: Callable[[str], None],
     timeout_seconds: float = 15.0,
 ) -> None:
-    """Translate text to Bengali ('bn') in a background thread."""
+    """Translate text to Bengali ('bn') using Gemini AI with deep-translator fallback."""
     _ = timeout_seconds
     cleaned = (text or "").strip()
     if not cleaned:
@@ -52,6 +54,15 @@ def translate_to_bengali_async(
         return
 
     def worker() -> None:
+        # 1. Try Gemini AI first if initialized
+        if ai_client.is_ready():
+            res = ai_client.translate_to_bengali(cleaned[:12000])
+            if res and not res.startswith("Error:") and not res.startswith("Gemini is not initialized"):
+                on_success(f"[Translated with Gemini AI]\n\n{res.strip()}")
+                return
+            logger.warning("Gemini translation failed, falling back to deep-translator: %s", res)
+
+        # 2. Fallback to deep-translator
         try:
             from deep_translator import GoogleTranslator
 
@@ -65,11 +76,11 @@ def translate_to_bengali_async(
             output = "\n\n".join(translated_parts).strip()
             if not output:
                 raise RuntimeError("Empty translation returned from Google Translate.")
-            on_success(output)
+            on_success(f"[Translated with Google Translate (Fallback)]\n\n{output}")
         except Exception as exc:
             logger.exception("Translation failed")
             on_error(
-                "Translation failed. Check your internet connection and try again.\n"
+                "Translation failed. Check your internet connection or Gemini API key.\n"
                 f"Details: {exc}"
             )
 

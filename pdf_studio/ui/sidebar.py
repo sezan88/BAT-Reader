@@ -1,4 +1,4 @@
-"""Right collapsible sidebar: ChatGPT AI Assistant (with Quick Summary) & Notes overview."""
+"""Right collapsible sidebar: Gemini AI Assistant (with Quick Actions) & Notes overview."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from utils.ai_sidebar import AISidebarService
 
 
 class RightSidebar(ctk.CTkFrame):
-    """Collapsible right sidebar hosting ChatGPT assistant and page notes."""
+    """Collapsible right sidebar hosting Gemini AI assistant and page notes."""
 
     TARGET_WIDTH = 328
 
@@ -25,6 +25,7 @@ class RightSidebar(ctk.CTkFrame):
         get_page_text_cb: Callable[[], str],
         on_jump_to_page: Callable[[int], None],
         on_open_settings: Callable[[], None],
+        get_selected_text_cb: Optional[Callable[[], str]] = None,
     ) -> None:
         super().__init__(
             master,
@@ -35,6 +36,7 @@ class RightSidebar(ctk.CTkFrame):
         self.pack_propagate(False)
         self.ai_service = ai_service
         self.get_page_text_cb = get_page_text_cb
+        self.get_selected_text_cb = get_selected_text_cb
         self.on_jump_to_page = on_jump_to_page
         self.on_open_settings = on_open_settings
 
@@ -51,7 +53,7 @@ class RightSidebar(ctk.CTkFrame):
 
         self.ai_tab_btn = ctk.CTkButton(
             header,
-            text="AI Assistant",
+            text="Gemini AI",
             width=110,
             height=26,
             font=font_body(bold=True),
@@ -146,7 +148,7 @@ class RightSidebar(ctk.CTkFrame):
         self.key_banner_slot = ctk.CTkFrame(self.ai_frame, fg_color="transparent", height=0)
         self.key_banner_slot.pack(fill="x")
 
-        # API Key banner (shown inline if key missing, or quick link)
+        # API Key banner (shown inline if key missing or invalid)
         self.key_banner = ctk.CTkFrame(
             self.key_banner_slot,
             fg_color=COLORS["surface"],
@@ -154,25 +156,25 @@ class RightSidebar(ctk.CTkFrame):
             border_width=1,
             border_color=COLORS["border"],
         )
-        self.key_entry = ctk.CTkEntry(
+        self.key_banner_lbl = ctk.CTkLabel(
             self.key_banner,
-            placeholder_text="sk-... OpenAI API Key",
-            show="*",
-            font=font_body(),
-            height=28,
+            text="Enter your free Gemini API key in Settings to enable AI features.",
+            font=("Segoe UI", 10),
+            text_color=COLORS["warning"],
+            wraplength=200,
+            justify="left",
         )
-        self.key_entry.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=6)
-        save_key_btn = ctk.CTkButton(
+        self.key_banner_lbl.pack(side="left", fill="x", expand=True, padx=(8, 4), pady=6)
+        ctk.CTkButton(
             self.key_banner,
-            text="Save",
-            width=52,
-            height=28,
+            text="Settings",
+            width=66,
+            height=26,
             fg_color=COLORS["highlight"],
             hover_color=COLORS["highlight_hover"],
             font=font_body(bold=True),
-            command=self._save_inline_key,
-        )
-        save_key_btn.pack(side="right", padx=(0, 8), pady=6)
+            command=self.on_open_settings,
+        ).pack(side="right", padx=(0, 8), pady=6)
 
         # Chat history scroll area
         self.chat_scroll = ctk.CTkScrollableFrame(
@@ -202,6 +204,37 @@ class RightSidebar(ctk.CTkFrame):
             height=18,
         )
         self.spinner_lbl.pack(fill="x", padx=10)
+
+        # Quick Action Buttons
+        qa_row = ctk.CTkFrame(self.ai_frame, fg_color="transparent")
+        qa_row.pack(fill="x", padx=8, pady=(2, 2))
+        ctk.CTkButton(
+            qa_row,
+            text="Summarize Page",
+            height=24,
+            font=("Segoe UI", 10, "bold"),
+            fg_color=COLORS["surface"],
+            hover_color=COLORS["accent"],
+            command=self._quick_summarize_page,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        ctk.CTkButton(
+            qa_row,
+            text="Explain Selection",
+            height=24,
+            font=("Segoe UI", 10, "bold"),
+            fg_color=COLORS["surface"],
+            hover_color=COLORS["accent"],
+            command=self._quick_explain_selection,
+        ).pack(side="left", fill="x", expand=True, padx=2)
+        ctk.CTkButton(
+            qa_row,
+            text="Translate (BN)",
+            height=24,
+            font=("Segoe UI", 10, "bold"),
+            fg_color=COLORS["surface"],
+            hover_color=COLORS["accent"],
+            command=self._quick_translate_bn,
+        ).pack(side="left", fill="x", expand=True, padx=(2, 0))
 
         # Options bar
         opt_row = ctk.CTkFrame(self.ai_frame, fg_color="transparent")
@@ -261,19 +294,47 @@ class RightSidebar(ctk.CTkFrame):
         self.send_btn.pack(side="right")
 
     def _refresh_key_banner(self) -> None:
-        if self.ai_service.has_api_key():
+        if self.ai_service.is_ready():
             self.key_banner.pack_forget()
         else:
+            if self.ai_service.startup_key_invalid:
+                self.key_banner_lbl.configure(
+                    text="API key expired or invalid — update in Settings"
+                )
+            else:
+                self.key_banner_lbl.configure(
+                    text="Enter your free Gemini API key in Settings to enable AI features."
+                )
             self.key_banner.pack(fill="x", padx=8, pady=(8, 0))
 
-    def _save_inline_key(self) -> None:
-        val = self.key_entry.get().strip()
-        if not val:
-            return
-        self.ai_service.set_api_key(val)
-        self.key_entry.delete(0, "end")
-        self._refresh_key_banner()
-        self._append_bubble("System", "OpenAI API key encrypted and saved locally.", is_user=False)
+    def _quick_summarize_page(self) -> None:
+        text = self.get_page_text_cb()
+        self.request_summary(text, is_selection=False)
+
+    def _quick_explain_selection(self) -> None:
+        sel = self.get_selected_text_cb() if self.get_selected_text_cb else ""
+        text = sel.strip() or self.get_page_text_cb()
+        self.set_open(True)
+        self.switch_tab("ai")
+        self._append_bubble("You", "Explain selection" if sel.strip() else "Explain current page", is_user=True)
+        self._set_loading(True)
+        self.ai_service.explain_async(
+            text,
+            on_success=lambda r: self.after(0, lambda: self._handle_ai_reply(r)),
+            on_error=lambda e: self.after(0, lambda: self._handle_ai_error(e)),
+        )
+
+    def _quick_translate_bn(self) -> None:
+        text = self.get_page_text_cb()
+        self.set_open(True)
+        self.switch_tab("ai")
+        self._append_bubble("You", "Translate page to Bengali", is_user=True)
+        self._set_loading(True)
+        self.ai_service.translate_async(
+            text,
+            on_success=lambda r: self.after(0, lambda: self._handle_ai_reply(r)),
+            on_error=lambda e: self.after(0, lambda: self._handle_ai_error(e)),
+        )
 
     def _on_prompt_enter(self, event: tk.Event) -> Optional[str]:
         if event.state & 0x0001:  # Shift+Return inserts newline
@@ -317,7 +378,7 @@ class RightSidebar(ctk.CTkFrame):
 
     def _handle_ai_reply(self, reply: str) -> None:
         self._set_loading(False)
-        self._append_bubble("ChatGPT", reply, is_user=False)
+        self._append_bubble("Gemini AI", reply, is_user=False)
 
     def _handle_ai_error(self, err: str) -> None:
         self._set_loading(False)
@@ -401,7 +462,6 @@ class RightSidebar(ctk.CTkFrame):
             pass
 
     def _clear_chat(self) -> None:
-        self.ai_service.clear_history()
         for child in list(self.chat_scroll.winfo_children()):
             if child is not self.empty_hint:
                 child.destroy()
