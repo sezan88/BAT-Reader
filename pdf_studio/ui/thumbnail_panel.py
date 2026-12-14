@@ -341,6 +341,8 @@ class ThumbnailPanel(ctk.CTkFrame):
             )
 
     def set_current_page(self, page_num: int) -> None:
+        if self._current_page == page_num and self._selected_pages == {page_num}:
+            return
         self._current_page = page_num
         if page_num not in self._selected_pages:
             self._selected_pages = {page_num}

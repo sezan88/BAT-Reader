@@ -159,6 +159,7 @@ class PDFDocumentWrapper:
         self._rejected_annotations: List[Dict[str, Any]] = []
         self._annotation_load_status: str = "none"
         self._cache: OrderedDict[Tuple[int, float, str], Image.Image] = OrderedDict()
+        self._page_size_cache: Dict[int, Tuple[float, float]] = {}
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
         self._page_ops_modified: bool = False
@@ -216,6 +217,7 @@ class PDFDocumentWrapper:
                 return
             self._closed = True
             self._cache.clear()
+            self._page_size_cache.clear()
             if self._doc is not None:
                 try:
                     if not self._doc.is_closed:
@@ -226,6 +228,7 @@ class PDFDocumentWrapper:
     def invalidate_cache(self) -> None:
         with self._lock:
             self._cache.clear()
+            self._page_size_cache.clear()
 
     def invalidate_page_cache(self, page_num: int) -> None:
         with self._lock:
@@ -327,6 +330,7 @@ class PDFDocumentWrapper:
             self._doc.close()
             self._doc = new_doc
             self._cache.clear()
+            self._page_size_cache.clear()
         self.annotations.restore(state["annots"])
         self._page_ops_modified = bool(state.get("page_ops_modified", False))
 
@@ -338,8 +342,13 @@ class PDFDocumentWrapper:
             self._ensure_open()
             if not (0 <= page_num < self._doc.page_count):
                 raise PDFStudioError(f"Page {page_num + 1} out of range.")
+            cached = self._page_size_cache.get(page_num)
+            if cached is not None:
+                return cached
             rect = self._doc[page_num].rect
-            return (float(rect.width), float(rect.height))
+            size = (float(rect.width), float(rect.height))
+            self._page_size_cache[page_num] = size
+            return size
 
     def render_page(
         self, page_num: int, zoom: float = 1.0, reading_mode: str = "dark"
@@ -483,6 +492,7 @@ class PDFDocumentWrapper:
             self.annotations.on_pages_deleted(set(unique))
             self._page_ops_modified = True
             self._cache.clear()
+            self._page_size_cache.clear()
             self.push_undo_state(include_pdf_bytes=True)
 
     def reorder_pages(self, new_order: List[int]) -> None:
@@ -499,6 +509,7 @@ class PDFDocumentWrapper:
             self.annotations.on_pages_reordered(new_order)
             self._page_ops_modified = True
             self._cache.clear()
+            self._page_size_cache.clear()
             self.push_undo_state(include_pdf_bytes=True)
 
     def duplicate_page(self, page_index: int) -> None:
@@ -510,6 +521,7 @@ class PDFDocumentWrapper:
             self.annotations.on_pages_duplicated(page_index)
             self._page_ops_modified = True
             self._cache.clear()
+            self._page_size_cache.clear()
             self.push_undo_state(include_pdf_bytes=True)
 
     # ------------------------------------------------------------------
@@ -587,6 +599,7 @@ class PDFDocumentWrapper:
             self.file_path = target
             self.file_name = os.path.basename(target)
             self._cache.clear()
+            self._page_size_cache.clear()
             try:
                 self.file_hash = compute_file_hash(target)
             except Exception as exc:

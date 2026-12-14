@@ -241,6 +241,10 @@ class Toolbar(ctk.CTkFrame):
         page_num: int = 0,
         page_count: int = 0,
     ) -> None:
+        sig = (has_doc, can_undo, can_redo, page_num, page_count)
+        if sig == getattr(self, "_last_doc_sig", None):
+            return
+        self._last_doc_sig = sig
         state_doc = "normal" if has_doc else "disabled"
         for key in (
             "save",

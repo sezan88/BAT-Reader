@@ -31,7 +31,7 @@ logger = logging.getLogger("pdf_studio.reader_panel")
 
 PAGE_GAP = 18
 PAGE_PAD = 24
-MAX_TK_PHOTO_CACHE = 15
+MAX_TK_PHOTO_CACHE = 8
 
 
 class ReaderPanel(ctk.CTkFrame):
@@ -63,7 +63,7 @@ class ReaderPanel(ctk.CTkFrame):
         self.reading_mode: str = "dark"
         self.split_flip_enabled: bool = False
 
-        self._render_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="PDFRender")
+        self._render_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="PDFRender")
         self._render_gen: int = 0
 
         # Continuous scroll virtual layout: [(ox, oy, w_px, h_px), ...]
@@ -80,6 +80,7 @@ class ReaderPanel(ctk.CTkFrame):
         self._embedded_photos: List[ImageTk.PhotoImage] = []
         self._preview_photos: List[ImageTk.PhotoImage] = []
         self._zoom_render_job: Optional[str] = None
+        self._redraw_job: Optional[str] = None
         self._last_layout_size: Tuple[int, int] = (0, 0)
         self._word_boxes_cache: Dict[int, List[Tuple[float, float, float, float, str]]] = {}
 
@@ -343,26 +344,8 @@ class ReaderPanel(ctk.CTkFrame):
             return
 
         anchor_page = self.current_page
-        if not smooth:
-            self.zoom = clamped
-            self._after_zoom_changed(anchor_page)
-            return
-
-        start = self.zoom
-        steps = 4
-
-        def step(i: int) -> None:
-            t = i / steps
-            self.zoom = round(start + (clamped - start) * t, 2)
-            self._rebuild_layout()
-            self._scroll_to_page_offset(anchor_page)
-            self.redraw_canvas()
-            if i < steps:
-                self.after(18, lambda: step(i + 1))
-            elif self.on_zoom_changed:
-                self.on_zoom_changed(self.zoom)
-
-        step(1)
+        self.zoom = clamped
+        self._after_zoom_changed(anchor_page)
 
     def _after_zoom_changed(self, anchor_page: int) -> None:
         if self._zoom_render_job is not None:
@@ -371,16 +354,18 @@ class ReaderPanel(ctk.CTkFrame):
             except Exception:
                 pass
             self._zoom_render_job = None
+        self._render_gen += 1
+        self._pending_renders.clear()
         self._rebuild_layout()
         self._scroll_to_page_offset(anchor_page)
         self.redraw_canvas(skip_render=True)
         if self.on_zoom_changed:
             self.on_zoom_changed(self.zoom)
-        self._zoom_render_job = self.after(110, self._commit_zoom_render)
+        self._zoom_render_job = self.after(150, self._commit_zoom_render)
 
     def _commit_zoom_render(self) -> None:
         self._zoom_render_job = None
-        if self._closing or not self.winfo_exists():
+        if getattr(self, "_closing", False) or not self.winfo_exists():
             return
         self._render_gen += 1
         self._pending_renders.clear()
@@ -607,7 +592,14 @@ class ReaderPanel(ctk.CTkFrame):
                 self._word_boxes_cache.pop(k, None)
 
         if page_num in self._get_visible_pages(margin=120):
-            self.redraw_canvas()
+            if getattr(self, "_redraw_job", None) is None:
+                self._redraw_job = self.after(40, self._run_coalesced_redraw)
+
+    def _run_coalesced_redraw(self) -> None:
+        self._redraw_job = None
+        if getattr(self, "_closing", False) or not self.winfo_exists():
+            return
+        self.redraw_canvas()
 
     def _render_with_page_flip(self, old_img: Image.Image, target_page: int, direction: int) -> None:
         """Feature 6: Smooth CSS-style page turn animation via Pillow frame interpolation."""
@@ -783,6 +775,7 @@ class ReaderPanel(ctk.CTkFrame):
         self._preview_photos.clear()
 
         vis_pages = self._get_visible_pages(margin=120)
+        fast_pages = set(self._get_visible_pages(margin=0)) if skip_render else set(vis_pages)
         self._drawn_pages = set(vis_pages)
         self._drawn_rendered = set()
 
@@ -809,12 +802,14 @@ class ReaderPanel(ctk.CTkFrame):
                 self.canvas.create_image(ox, oy, anchor="nw", image=entry[1], tags=("page", f"p_{pno}"))
             else:
                 preview_pil = None
-                for (cpno, _, cmode), (cpil, _) in reversed(list(self._page_photos.items())):
-                    if cpno == pno and cmode == self.reading_mode:
-                        preview_pil = cpil
-                        break
+                if pno in fast_pages:
+                    for (cpno, _, cmode), (cpil, _) in reversed(list(self._page_photos.items())):
+                        if cpno == pno and cmode == self.reading_mode:
+                            preview_pil = cpil
+                            break
                 if preview_pil is not None:
-                    scaled = preview_pil.resize((max(1, pw), max(1, ph)), Image.Resampling.BILINEAR)
+                    resample = Image.Resampling.NEAREST if skip_render else Image.Resampling.BILINEAR
+                    scaled = preview_pil.resize((max(1, pw), max(1, ph)), resample)
                     preview_tk = ImageTk.PhotoImage(scaled)
                     self._preview_photos.append(preview_tk)
                     self.canvas.create_image(ox, oy, anchor="nw", image=preview_tk, tags=("page", f"p_{pno}"))
@@ -915,7 +910,8 @@ class ReaderPanel(ctk.CTkFrame):
                 if sel and sel.page == pno:
                     self._draw_selection_handles(sel)
 
-        self._queue_missing_visible_pages(vis_pages)
+        if not skip_render:
+            self._queue_missing_visible_pages(vis_pages)
 
     def _draw_annotation_item(self, item: AnyAnnotation) -> None:
         z = self.zoom

@@ -872,6 +872,16 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.split_view.apply_cursor_all()
 
     def _on_viewer_state_changed(self) -> None:
+        job = getattr(self, "_viewer_state_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+        self._viewer_state_job = self.after(120, self._apply_viewer_state_changed)
+
+    def _apply_viewer_state_changed(self) -> None:
+        self._viewer_state_job = None
         panel = self.split_view.active_panel
         if self._active_tab_id and self._active_tab_id in self._tabs and panel is self.split_view.left_panel:
             tab = self._tabs[self._active_tab_id]
