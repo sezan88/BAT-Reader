@@ -250,6 +250,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_extract_page=self._on_extract_page,
             on_duplicate_page=self._on_duplicate_page,
             on_export_page_image=self.open_export_image_dialog,
+            on_slot_resized=lambda: self.split_view.relayout_now(),
         )
         self.thumb_panel.pack(side="left", fill="y")
 
@@ -603,7 +604,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         settings = self.storage.get_settings()
-        default_zoom = float(settings.get("default_zoom", 1.0))
+        default_zoom = float(settings.get("default_zoom", 2.5))
         saved_zoom = self.storage.get_saved_zoom(doc.file_hash, default_zoom=default_zoom)
         stats = self.storage.get_reading_stats(doc.file_hash)
         start_page = int(stats["last_page"]) if stats else 0

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
+import time
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 import customtkinter as ctk
 from PIL import ImageTk
@@ -21,6 +23,8 @@ class ThumbnailPanel(ctk.CTkFrame):
     """Scrollable page thumbnails with Ctrl+click multi-select, drag reorder, and context menu."""
 
     TARGET_WIDTH = 196
+    ANIM_OPEN_MS = 180
+    ANIM_CLOSE_MS = 150
 
     def __init__(
         self,
@@ -31,6 +35,7 @@ class ThumbnailPanel(ctk.CTkFrame):
         on_extract_page: Callable[[int], None],
         on_duplicate_page: Callable[[int], None],
         on_export_page_image: Callable[[int], None],
+        on_slot_resized: Optional[Callable[[], None]] = None,
     ) -> None:
         super().__init__(
             master,
@@ -47,6 +52,7 @@ class ThumbnailPanel(ctk.CTkFrame):
         self.on_extract_page = on_extract_page
         self.on_duplicate_page = on_duplicate_page
         self.on_export_page_image = on_export_page_image
+        self._on_slot_resized_cb = on_slot_resized
 
         self._doc: Optional[PDFDocumentWrapper] = None
         self._current_page: int = 0
@@ -60,9 +66,21 @@ class ThumbnailPanel(ctk.CTkFrame):
         self._drop_indicator: Optional[tk.Frame] = None
         self._is_open: bool = True
         self._animating: bool = False
+        self._anim_job: Optional[str] = None
+        self._anim_x: float = 0.0
+        self._pending_thumbs: List[Tuple[int, object, int]] = []
+
+        self._inner = ctk.CTkFrame(
+            self,
+            width=self.TARGET_WIDTH,
+            fg_color=COLORS["panel"],
+            corner_radius=0,
+            border_width=0,
+        )
+        self._inner.place(x=0, y=0, relheight=1.0)
 
         # Header
-        header = ctk.CTkFrame(self, fg_color=COLORS["surface"], height=36, corner_radius=0)
+        header = ctk.CTkFrame(self._inner, fg_color=COLORS["surface"], height=36, corner_radius=0)
         header.pack(fill="x")
         header.pack_propagate(False)
 
@@ -89,7 +107,7 @@ class ThumbnailPanel(ctk.CTkFrame):
 
         # Scrollable container
         self.scroll_frame = ctk.CTkScrollableFrame(
-            self,
+            self._inner,
             fg_color=COLORS["panel"],
             scrollbar_button_color=COLORS["surface"],
             scrollbar_button_hover_color=COLORS["accent"],
@@ -115,35 +133,113 @@ class ThumbnailPanel(ctk.CTkFrame):
             command=lambda: self.on_export_page_image(self._ctx_page),
         )
 
-    def set_open(self, should_open: bool, animate: bool = True) -> None:
-        if self._is_open == should_open and not self._animating:
+    def _on_slot_resized(self) -> None:
+        if self._on_slot_resized_cb is None:
             return
+        try:
+            self._on_slot_resized_cb()
+        except Exception as exc:
+            logger.warning("on_slot_resized callback failed: %s", exc)
+
+    def _flush_pending_thumbs(self) -> None:
+        if not self._pending_thumbs:
+            return
+        pending = self._pending_thumbs
+        self._pending_thumbs = []
+        for pno, pil_img, gen in pending:
+            if gen == self._load_generation:
+                self._set_thumb_image(pno, pil_img, gen)
+
+    def set_open(self, should_open: bool, animate: bool = True) -> None:
+        if should_open == self._is_open and self._anim_job is None and not self._animating:
+            return
+        if self._anim_job is not None:
+            try:
+                self.after_cancel(self._anim_job)
+            except Exception:
+                pass
+            self._anim_job = None
+            self._animating = False
+
         self._is_open = should_open
+        target_x = 0.0 if should_open else float(-self.TARGET_WIDTH)
+
         if not animate:
             self.configure(width=self.TARGET_WIDTH if should_open else 0)
             if should_open:
                 self.pack_propagate(False)
+            self._anim_x = target_x
+            self._inner.place_configure(x=round(target_x))
+            self.update_idletasks()
+            self._on_slot_resized()
+            self._flush_pending_thumbs()
             return
 
-        start_w = self.winfo_width() or (self.TARGET_WIDTH if not should_open else 0)
-        end_w = self.TARGET_WIDTH if should_open else 0
-        steps = 10
+        if should_open:
+            self.configure(width=self.TARGET_WIDTH)
+            self.pack_propagate(False)
+            self.update_idletasks()
+            self._on_slot_resized()
+
+        start_x = self._anim_x
+        duration_s = (self.ANIM_OPEN_MS if should_open else self.ANIM_CLOSE_MS) / 1000.0
+        t0 = time.perf_counter()
+        last_applied_x = round(start_x)
         self._animating = True
+        debug = os.environ.get("PDFSTUDIO_ANIM_DEBUG") == "1"
+        frame_times: List[float] = []
+        frames_drawn = 0
 
-        def step(i: int) -> None:
+        def tick() -> None:
+            nonlocal last_applied_x, frames_drawn
             if not self.winfo_exists():
-                return
-            t = i / steps
-            # Smooth ease-out cubic
-            eased = 1 - (1 - t) ** 3
-            w = int(round(start_w + (end_w - start_w) * eased))
-            self.configure(width=max(0, w))
-            if i < steps:
-                self.after(14, lambda: step(i + 1))
-            else:
+                self._anim_job = None
                 self._animating = False
+                return
+            now = time.perf_counter()
+            if debug:
+                frame_times.append(now)
+            t = min(1.0, (now - t0) / duration_s)
+            eased = 1.0 - (1.0 - t) ** 3
+            x = start_x + (target_x - start_x) * eased
+            self._anim_x = x
+            rx = round(x)
+            if rx != last_applied_x:
+                self._inner.place_configure(x=rx)
+                last_applied_x = rx
+                frames_drawn += 1
+            if t < 1.0:
+                self._anim_job = self.after(8, tick)
+            else:
+                self._anim_job = None
+                self._anim_x = target_x
+                if round(target_x) != last_applied_x:
+                    self._inner.place_configure(x=round(target_x))
+                    frames_drawn += 1
+                self._animating = False
+                if not should_open:
+                    self.configure(width=0)
+                    self.update_idletasks()
+                    self._on_slot_resized()
+                self._flush_pending_thumbs()
+                if debug:
+                    total_ms = (now - t0) * 1000.0
+                    intervals = [
+                        (frame_times[i] - frame_times[i - 1]) * 1000.0
+                        for i in range(1, len(frame_times))
+                    ]
+                    avg_ms = sum(intervals) / len(intervals) if intervals else 0.0
+                    max_ms = max(intervals) if intervals else 0.0
+                    logger.info(
+                        "ThumbnailPanel anim (%s): frames=%d total=%.1fms avg=%.1fms max=%.1fms",
+                        "open" if should_open else "close",
+                        frames_drawn,
+                        total_ms,
+                        avg_ms,
+                        max_ms,
+                    )
 
-        step(1)
+        self._anim_job = self.after(8, tick)
 
     @property
     def is_open(self) -> bool:
@@ -153,6 +249,7 @@ class ThumbnailPanel(ctk.CTkFrame):
         self._doc = doc
         self._current_page = current_page
         self._selected_pages = {current_page} if doc else set()
+        self._pending_thumbs.clear()
         self._load_generation += 1
         gen = self._load_generation
 
@@ -224,6 +321,9 @@ class ThumbnailPanel(ctk.CTkFrame):
         self._executor.submit(render_worker)
 
     def _set_thumb_image(self, page_num: int, pil_img, gen: int) -> None:
+        if self._animating:
+            self._pending_thumbs.append((page_num, pil_img, gen))
+            return
         if gen != self._load_generation or page_num not in self._cards:
             return
         card = self._cards[page_num]

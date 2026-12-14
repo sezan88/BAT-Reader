@@ -114,6 +114,11 @@ class SplitViewContainer(ctk.CTkFrame):
         self.active_panel: ReaderPanel = self.left_panel
         self.paned.add(self.left_wrap, stretch="always", minsize=240)
 
+    def relayout_now(self) -> None:
+        self.left_panel.relayout_now()
+        if self.is_split:
+            self.right_panel.relayout_now()
+
     def _set_active_panel(self, panel: ReaderPanel) -> None:
         if self.active_panel is not panel:
             self.active_panel = panel

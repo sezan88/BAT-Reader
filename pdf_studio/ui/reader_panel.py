@@ -80,6 +80,7 @@ class ReaderPanel(ctk.CTkFrame):
         self._embedded_photos: List[ImageTk.PhotoImage] = []
         self._preview_photos: List[ImageTk.PhotoImage] = []
         self._zoom_render_job: Optional[str] = None
+        self._last_layout_size: Tuple[int, int] = (0, 0)
         self._word_boxes_cache: Dict[int, List[Tuple[float, float, float, float, str]]] = {}
 
         # Selection / Search / TTS highlight state
@@ -273,7 +274,7 @@ class ReaderPanel(ctk.CTkFrame):
         self,
         doc: Optional[PDFDocumentWrapper],
         page_num: int = 0,
-        zoom: float = 1.0,
+        zoom: float = 2.5,
         reading_mode: str = "dark",
     ) -> None:
         self._close_inline_editor(commit=False)
@@ -698,8 +699,23 @@ class ReaderPanel(ctk.CTkFrame):
 
         draw_frame(1)
 
+    def relayout_now(self) -> None:
+        """Synchronously re-layout for the current canvas size (used by panel animations)."""
+        if self.doc is None:
+            return
+        if self._configure_after_id is not None:
+            try:
+                self.after_cancel(self._configure_after_id)
+            except Exception:
+                pass
+            self._configure_after_id = None
+        self._apply_configure()
+
     def _on_canvas_configure(self, _event=None) -> None:
         if self.doc is None or self._flip_animating:
+            return
+        cur_size = (self.canvas.winfo_width(), self.canvas.winfo_height())
+        if cur_size == self._last_layout_size:
             return
         if self._configure_after_id is not None:
             try:
@@ -711,6 +727,7 @@ class ReaderPanel(ctk.CTkFrame):
     def _apply_configure(self) -> None:
         self._configure_after_id = None
         if self.doc is not None and not self._flip_animating:
+            self._last_layout_size = (self.canvas.winfo_width(), self.canvas.winfo_height())
             anchor = self.current_page
             self._rebuild_layout()
             self._scroll_to_page_offset(anchor)
