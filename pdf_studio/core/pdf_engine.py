@@ -160,6 +160,7 @@ class PDFDocumentWrapper:
         self._annotation_load_status: str = "none"
         self._cache: OrderedDict[Tuple[int, float, str], Image.Image] = OrderedDict()
         self._page_size_cache: Dict[int, Tuple[float, float]] = {}
+        self._displaylist_cache: OrderedDict[int, Any] = OrderedDict()
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
         self._page_ops_modified: bool = False
@@ -218,6 +219,7 @@ class PDFDocumentWrapper:
             self._closed = True
             self._cache.clear()
             self._page_size_cache.clear()
+            self._displaylist_cache.clear()
             if self._doc is not None:
                 try:
                     if not self._doc.is_closed:
@@ -229,6 +231,7 @@ class PDFDocumentWrapper:
         with self._lock:
             self._cache.clear()
             self._page_size_cache.clear()
+            self._displaylist_cache.clear()
 
     def invalidate_page_cache(self, page_num: int) -> None:
         with self._lock:
@@ -331,6 +334,7 @@ class PDFDocumentWrapper:
             self._doc = new_doc
             self._cache.clear()
             self._page_size_cache.clear()
+            self._displaylist_cache.clear()
         self.annotations.restore(state["annots"])
         self._page_ops_modified = bool(state.get("page_ops_modified", False))
 
@@ -382,8 +386,14 @@ class PDFDocumentWrapper:
                 return self._cache[key]
 
             mat = pymupdf.Matrix(eff_zoom, eff_zoom)
-            pix = page.get_pixmap(matrix=mat, alpha=False)
-            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+            dl = self._displaylist_cache.get(page_num)
+            if dl is None:
+                dl = page.get_displaylist()
+                self._displaylist_cache[page_num] = dl
+            self._displaylist_cache.move_to_end(page_num)
+            while len(self._displaylist_cache) > 20:
+                self._displaylist_cache.popitem(last=False)
+            pix = dl.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB, alpha=False)
             photo_boxes_px: Optional[List[Tuple[int, int, int, int]]] = None
             if reading_mode == "dark":
                 page_area = max(1.0, float(page.rect.width * page.rect.height))
@@ -405,8 +415,11 @@ class PDFDocumentWrapper:
                         )
                 if boxes:
                     photo_boxes_px = boxes
-            processed = apply_reading_mode(img, reading_mode, photo_boxes_px=photo_boxes_px)
 
+        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        processed = apply_reading_mode(img, reading_mode, photo_boxes_px=photo_boxes_px)
+
+        with self._lock:
             self._cache[key] = processed
             self._cache.move_to_end(key)
             while len(self._cache) > MAX_PAGE_CACHE:
@@ -493,6 +506,7 @@ class PDFDocumentWrapper:
             self._page_ops_modified = True
             self._cache.clear()
             self._page_size_cache.clear()
+            self._displaylist_cache.clear()
             self.push_undo_state(include_pdf_bytes=True)
 
     def reorder_pages(self, new_order: List[int]) -> None:
@@ -510,6 +524,7 @@ class PDFDocumentWrapper:
             self._page_ops_modified = True
             self._cache.clear()
             self._page_size_cache.clear()
+            self._displaylist_cache.clear()
             self.push_undo_state(include_pdf_bytes=True)
 
     def duplicate_page(self, page_index: int) -> None:
@@ -522,6 +537,7 @@ class PDFDocumentWrapper:
             self._page_ops_modified = True
             self._cache.clear()
             self._page_size_cache.clear()
+            self._displaylist_cache.clear()
             self.push_undo_state(include_pdf_bytes=True)
 
     # ------------------------------------------------------------------
@@ -600,6 +616,7 @@ class PDFDocumentWrapper:
             self.file_name = os.path.basename(target)
             self._cache.clear()
             self._page_size_cache.clear()
+            self._displaylist_cache.clear()
             try:
                 self.file_hash = compute_file_hash(target)
             except Exception as exc:

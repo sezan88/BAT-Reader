@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import time
 import tkinter as tk
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -32,6 +33,7 @@ logger = logging.getLogger("pdf_studio.reader_panel")
 PAGE_GAP = 18
 PAGE_PAD = 24
 MAX_TK_PHOTO_CACHE = 8
+PROFILE_ZOOM = True
 
 
 class ReaderPanel(ctk.CTkFrame):
@@ -82,6 +84,9 @@ class ReaderPanel(ctk.CTkFrame):
         self._zoom_render_job: Optional[str] = None
         self._redraw_job: Optional[str] = None
         self._last_layout_size: Tuple[int, int] = (0, 0)
+        self._page_sizes_pt: List[Tuple[float, float]] = []
+        self._last_zoom_ts: float = 0.0
+        self._latest_by_page: Dict[Tuple[int, str], Tuple[int, Image.Image]] = {}
         self._word_boxes_cache: Dict[int, List[Tuple[float, float, float, float, str]]] = {}
 
         # Selection / Search / TTS highlight state
@@ -292,6 +297,10 @@ class ReaderPanel(ctk.CTkFrame):
         self._drawn_rendered.clear()
         self._overlay_photos.clear()
         self._word_boxes_cache.clear()
+        self._latest_by_page.clear()
+        self._page_sizes_pt = (
+            [doc.get_page_size(pno) for pno in range(doc.page_count)] if doc is not None else []
+        )
         self._selected_annot_id = None
         self._selected_word_page = None
         self._selected_word_rects.clear()
@@ -343,6 +352,9 @@ class ReaderPanel(ctk.CTkFrame):
         if abs(clamped - self.zoom) < 0.005:
             return
 
+        if PROFILE_ZOOM:
+            self._prof_zoom_t0 = time.perf_counter()
+            self._prof_crisp_logged = False
         anchor_page = self.current_page
         self.zoom = clamped
         self._after_zoom_changed(anchor_page)
@@ -354,14 +366,25 @@ class ReaderPanel(ctk.CTkFrame):
             except Exception:
                 pass
             self._zoom_render_job = None
+        self._last_zoom_ts = time.monotonic()
         self._render_gen += 1
         self._pending_renders.clear()
+        t_lay0 = time.perf_counter()
         self._rebuild_layout()
+        t_lay_ms = (time.perf_counter() - t_lay0) * 1000.0
         self._scroll_to_page_offset(anchor_page)
+        t_red0 = time.perf_counter()
         self.redraw_canvas(skip_render=True)
+        t_red_ms = (time.perf_counter() - t_red0) * 1000.0
+        if PROFILE_ZOOM and getattr(self, "_prof_zoom_t0", None) is not None:
+            t_first_ms = (time.perf_counter() - self._prof_zoom_t0) * 1000.0
+            logger.info(
+                "PROFILE_ZOOM: _rebuild_layout=%.1fms redraw(skip_render=True)=%.1fms first_redraw=%.1fms",
+                t_lay_ms, t_red_ms, t_first_ms,
+            )
         if self.on_zoom_changed:
             self.on_zoom_changed(self.zoom)
-        self._zoom_render_job = self.after(150, self._commit_zoom_render)
+        self._zoom_render_job = self.after(30, self._commit_zoom_render)
 
     def _commit_zoom_render(self) -> None:
         self._zoom_render_job = None
@@ -395,6 +418,8 @@ class ReaderPanel(ctk.CTkFrame):
         self._pending_renders.clear()
         self._page_photos.clear()
         self._word_boxes_cache.clear()
+        self._latest_by_page.clear()
+        self._page_sizes_pt = [self.doc.get_page_size(pno) for pno in range(self.doc.page_count)]
         self._rebuild_layout()
         self.redraw_canvas()
 
@@ -413,8 +438,11 @@ class ReaderPanel(ctk.CTkFrame):
         y = float(PAGE_PAD)
         max_w = cw
 
+        if len(self._page_sizes_pt) != self.doc.page_count:
+            self._page_sizes_pt = [self.doc.get_page_size(pno) for pno in range(self.doc.page_count)]
+
         for pno in range(self.doc.page_count):
-            pw_pt, ph_pt = self.doc.get_page_size(pno)
+            pw_pt, ph_pt = self._page_sizes_pt[pno]
             w_px = max(1, int(round(pw_pt * self.zoom)))
             h_px = max(1, int(round(ph_pt * self.zoom)))
             ox = max(float(PAGE_PAD), (cw - w_px) / 2.0)
@@ -453,6 +481,9 @@ class ReaderPanel(ctk.CTkFrame):
         self.after(16, self._process_scroll_sync)
 
     def _process_scroll_sync(self) -> None:
+        if time.monotonic() - self._last_zoom_ts < 0.12:
+            self._scroll_check_pending = False
+            return
         self._scroll_check_pending = False
         if self.doc is None or not self._page_layouts or self._flip_animating:
             return
@@ -553,13 +584,34 @@ class ReaderPanel(ctk.CTkFrame):
                     if gen != self._render_gen or doc._doc.is_closed:
                         self._pending_renders.discard(k)
                         return
+                    t_r0 = time.perf_counter()
                     img = doc.render_page(p, zoom=zoom, reading_mode=mode)
-                    words = doc.get_word_boxes(p)
+                    t_r_ms = (time.perf_counter() - t_r0) * 1000.0
+                    words = self._word_boxes_cache.get(p)
                     if gen == self._render_gen:
                         try:
                             self.after(0, lambda: self._on_page_rendered(p, k, img, words, gen))
                         except RuntimeError:
                             pass
+                    if words is None and gen == self._render_gen and not doc._doc.is_closed:
+                        t_w0 = time.perf_counter()
+                        computed_words = doc.get_word_boxes(p)
+                        t_w_ms = (time.perf_counter() - t_w0) * 1000.0
+                        if PROFILE_ZOOM:
+                            logger.info(
+                                "PROFILE_ZOOM: p.%s render_page=%.1fms get_word_boxes=%.1fms",
+                                p + 1, t_r_ms, t_w_ms,
+                            )
+                        if gen == self._render_gen:
+                            try:
+                                self.after(
+                                    0,
+                                    lambda pno=p, w=computed_words, g=gen: self._store_word_boxes(pno, w, g),
+                                )
+                            except RuntimeError:
+                                pass
+                    elif PROFILE_ZOOM:
+                        logger.info("PROFILE_ZOOM: p.%s render_page=%.1fms get_word_boxes=cached", p + 1, t_r_ms)
                 except Exception as exc:
                     self._pending_renders.discard(k)
                     msg = str(exc)
@@ -568,28 +620,53 @@ class ReaderPanel(ctk.CTkFrame):
 
             self._render_executor.submit(worker)
 
+    def _store_word_boxes(
+        self,
+        page_num: int,
+        words: List[Tuple[float, float, float, float, str]],
+        gen: int,
+    ) -> None:
+        if gen != self._render_gen or not self.winfo_exists():
+            return
+        self._word_boxes_cache[page_num] = words
+        if len(self._word_boxes_cache) > 12:
+            for k in list(self._word_boxes_cache.keys())[:-12]:
+                self._word_boxes_cache.pop(k, None)
+
     def _on_page_rendered(
         self,
         page_num: int,
         key: Tuple[int, int, str],
         img: Image.Image,
-        words: List[Tuple[float, float, float, float, str]],
+        words: Optional[List[Tuple[float, float, float, float, str]]],
         gen: int,
     ) -> None:
         self._pending_renders.discard(key)
         if gen != self._render_gen or not self.winfo_exists():
             return
 
+        t_p0 = time.perf_counter()
         photo = ImageTk.PhotoImage(img)
+        t_p_ms = (time.perf_counter() - t_p0) * 1000.0
+        if PROFILE_ZOOM:
+            logger.info("PROFILE_ZOOM: p.%s ImageTk.PhotoImage=%.1fms", page_num + 1, t_p_ms)
+            if not getattr(self, "_prof_crisp_logged", True) and getattr(self, "_prof_zoom_t0", None) is not None and page_num in self._get_visible_pages(margin=120):
+                self._prof_crisp_logged = True
+                logger.info(
+                    "PROFILE_ZOOM: start->first_crisp=%.1fms",
+                    (time.perf_counter() - self._prof_zoom_t0) * 1000.0,
+                )
         self._page_photos[key] = (img, photo)
         self._page_photos.move_to_end(key)
         while len(self._page_photos) > MAX_TK_PHOTO_CACHE:
             self._page_photos.popitem(last=False)
+        self._latest_by_page[(page_num, key[2])] = (key[1], img)
 
-        self._word_boxes_cache[page_num] = words
-        if len(self._word_boxes_cache) > 12:
-            for k in list(self._word_boxes_cache.keys())[:-12]:
-                self._word_boxes_cache.pop(k, None)
+        if words is not None:
+            self._word_boxes_cache[page_num] = words
+            if len(self._word_boxes_cache) > 12:
+                for k in list(self._word_boxes_cache.keys())[:-12]:
+                    self._word_boxes_cache.pop(k, None)
 
         if page_num in self._get_visible_pages(margin=120):
             if getattr(self, "_redraw_job", None) is None:
@@ -803,10 +880,9 @@ class ReaderPanel(ctk.CTkFrame):
             else:
                 preview_pil = None
                 if pno in fast_pages:
-                    for (cpno, _, cmode), (cpil, _) in reversed(list(self._page_photos.items())):
-                        if cpno == pno and cmode == self.reading_mode:
-                            preview_pil = cpil
-                            break
+                    latest = self._latest_by_page.get((pno, self.reading_mode))
+                    if latest is not None:
+                        preview_pil = latest[1]
                 if preview_pil is not None:
                     resample = Image.Resampling.NEAREST if skip_render else Image.Resampling.BILINEAR
                     scaled = preview_pil.resize((max(1, pw), max(1, ph)), resample)

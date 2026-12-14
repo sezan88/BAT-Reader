@@ -1102,12 +1102,11 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             else:
                 self.attributes("-fullscreen", False)
                 self.update_idletasks()
-                self.tab_bar.pack(fill="x")
-                self.toolbar.pack(fill="x")
-                self.body_frame.pack(fill="both", expand=True)
+                self.tab_bar.pack(fill="x", before=self.body_frame)
+                self.toolbar.pack(fill="x", before=self.body_frame)
                 self.status_bar.pack(fill="x", side="bottom")
-                self.thumb_panel.pack(side="left", fill="y")
-                self.right_sidebar.pack(side="right", fill="y")
+                self.thumb_panel.pack(side="left", fill="y", before=self.center_stack)
+                self.right_sidebar.pack(side="right", fill="y", after=self.center_stack)
                 try:
                     geom = getattr(self, "_pre_focus_geometry", None)
                     if geom:
