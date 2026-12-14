@@ -1,0 +1,617 @@
+"""Security suite: encrypted vault, digital signature verification, stegano scan, metadata stripper."""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
+import io
+import json
+import logging
+import os
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import keyring
+import numpy as np
+import pymupdf
+from cryptography import x509
+from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding, rsa
+from cryptography.hazmat.primitives.serialization import pkcs7
+from PIL import Image
+from pyasn1.codec.der import decoder as der_decoder, encoder as der_encoder
+from pyasn1.type import univ
+from pyasn1_modules import rfc5652
+from pypdf import PdfReader
+
+logger = logging.getLogger("pdf_studio.security")
+
+KEYRING_SERVICE = "PDFStudio"
+KEYRING_FERNET_USER = "fernet_master_key"
+KEYRING_GDRIVE_USER = "gdrive_oauth_token"
+MAX_STEG_IMAGE_PIXELS = 20_000_000
+
+
+def _app_data_dir() -> str:
+    base = os.path.join(os.path.expanduser("~"), ".pdf_studio")
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+class SecretVault:
+    """Stores sensitive API keys encrypted with Fernet; master key kept in OS keyring."""
+
+    def __init__(self, vault_dir: Optional[str] = None) -> None:
+        self._dir = vault_dir or _app_data_dir()
+        os.makedirs(self._dir, exist_ok=True)
+        self._vault_path = os.path.join(self._dir, "secrets.enc")
+        self._fernet = Fernet(self._get_or_create_master_key())
+
+    def _get_or_create_master_key(self) -> bytes:
+        try:
+            stored = keyring.get_password(KEYRING_SERVICE, KEYRING_FERNET_USER)
+            if stored:
+                return stored.encode("utf-8")
+            key = Fernet.generate_key()
+            keyring.set_password(KEYRING_SERVICE, KEYRING_FERNET_USER, key.decode("utf-8"))
+            return key
+        except Exception as exc:
+            logger.warning("Keyring unavailable, using local machine-derived key: %s", exc)
+            # Machine-scoped fallback (never stores plaintext secrets)
+            seed = f"{os.path.expanduser('~')}|PDFStudioVault|{os.name}".encode("utf-8")
+            digest = hashlib.sha256(seed).digest()
+            return base64.urlsafe_b64encode(digest)
+
+    def _load_all(self) -> Dict[str, str]:
+        if not os.path.exists(self._vault_path):
+            return {}
+        try:
+            with open(self._vault_path, "rb") as f:
+                enc = f.read()
+            if not enc:
+                return {}
+            dec = self._fernet.decrypt(enc)
+            data = json.loads(dec.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except InvalidToken:
+            logger.error("Encrypted vault token invalid or corrupted.")
+            return {}
+        except Exception as exc:
+            logger.error("Failed reading encrypted vault: %s", exc)
+            return {}
+
+    def _save_all(self, data: Dict[str, str]) -> None:
+        raw = json.dumps(data).encode("utf-8")
+        enc = self._fernet.encrypt(raw)
+        with open(self._vault_path, "wb") as f:
+            f.write(enc)
+
+    def set_secret(self, name: str, value: str) -> None:
+        data = self._load_all()
+        if value:
+            data[name] = value
+        else:
+            data.pop(name, None)
+        self._save_all(data)
+
+    def get_secret(self, name: str, default: str = "") -> str:
+        return self._load_all().get(name, default)
+
+    @staticmethod
+    def save_oauth_token(token_json: str) -> None:
+        try:
+            if token_json:
+                keyring.set_password(KEYRING_SERVICE, KEYRING_GDRIVE_USER, token_json)
+            else:
+                try:
+                    keyring.delete_password(KEYRING_SERVICE, KEYRING_GDRIVE_USER)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.warning("Keyring OAuth save fallback: %s", exc)
+            SecretVault().set_secret("gdrive_oauth_token_fallback", token_json)
+
+    @staticmethod
+    def load_oauth_token() -> str:
+        try:
+            tok = keyring.get_password(KEYRING_SERVICE, KEYRING_GDRIVE_USER)
+            if tok:
+                return tok
+        except Exception:
+            pass
+        return SecretVault().get_secret("gdrive_oauth_token_fallback", "")
+
+
+# ----------------------------------------------------------------------
+# Feature 31: Digital Signature Verification
+# ----------------------------------------------------------------------
+@dataclass
+class SignatureInfo:
+    field_name: str
+    signer_name: str
+    issuer_name: str
+    sign_date: str
+    cert_valid_from: str
+    cert_valid_to: str
+    cert_currently_valid: bool
+    modified_after_signing: bool
+    signature_valid: bool
+    status_label: str  # "VALID", "INVALID", "TAMPERED", "EXPIRED"
+    details: str
+
+
+_DIGEST_OID_MAP = {
+    "1.3.14.3.2.26": ("sha1", hashes.SHA1()),
+    "2.16.840.1.101.3.4.2.1": ("sha256", hashes.SHA256()),
+    "2.16.840.1.101.3.4.2.2": ("sha384", hashes.SHA384()),
+    "2.16.840.1.101.3.4.2.3": ("sha512", hashes.SHA512()),
+}
+
+
+def _parse_pdf_date(raw_date: str) -> str:
+    if not raw_date:
+        return "Unknown"
+    m = re.match(r"D:(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})", raw_date)
+    if m:
+        y, mo, d, h, mi, s = m.groups()
+        return f"{y}-{mo}-{d} {h}:{mi}:{s}"
+    return raw_date
+
+
+def _x509_cn(name: x509.Name) -> str:
+    try:
+        attrs = name.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
+        if attrs:
+            return str(attrs[0].value)
+    except Exception:
+        pass
+    return name.rfc4514_string()
+
+
+def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
+    """Scan PDF for /Sig digital signatures and verify using cryptography + CMS ASN.1."""
+    abs_path = os.path.abspath(file_path)
+    with open(abs_path, "rb") as f:
+        pdf_bytes = f.read()
+
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    fields = reader.get_fields() or {}
+    results: List[SignatureInfo] = []
+
+    sig_objects: List[Tuple[str, Any]] = []
+    for fname, fobj in fields.items():
+        if getattr(fobj, "field_type", None) == "/Sig" or (
+            isinstance(fobj, dict) and fobj.get("/FT") == "/Sig"
+        ):
+            val = fobj.get("/V") if isinstance(fobj, dict) else getattr(fobj, "value", None)
+            if val:
+                sig_objects.append((fname, val))
+
+    # Also scan annotations for /Sig widget if get_fields missed any
+    if not sig_objects:
+        for page in reader.pages:
+            for annot in page.get("/Annots") or []:
+                obj = annot.get_object()
+                if obj.get("/FT") == "/Sig" and obj.get("/V"):
+                    sig_objects.append((str(obj.get("/T", "Signature")), obj.get("/V").get_object()))
+
+    for fname, sig_val in sig_objects:
+        try:
+            if hasattr(sig_val, "get_object"):
+                sig_val = sig_val.get_object()
+            contents = bytes(sig_val.get("/Contents", b""))
+            byte_range = [int(x) for x in sig_val.get("/ByteRange", [])]
+            pdf_date = _parse_pdf_date(str(sig_val.get("/M", "")))
+
+            if len(byte_range) != 4 or not contents:
+                results.append(
+                    SignatureInfo(
+                        field_name=fname,
+                        signer_name="Unknown",
+                        issuer_name="Unknown",
+                        sign_date=pdf_date,
+                        cert_valid_from="Unknown",
+                        cert_valid_to="Unknown",
+                        cert_currently_valid=False,
+                        modified_after_signing=True,
+                        signature_valid=False,
+                        status_label="INVALID",
+                        details="Malformed /ByteRange or empty /Contents.",
+                    )
+                )
+                continue
+
+            o1, l1, o2, l2 = byte_range
+            signed_data_bytes = pdf_bytes[o1 : o1 + l1] + pdf_bytes[o2 : o2 + l2]
+            # Check trailing bytes beyond ByteRange (allow only trivial whitespace)
+            trailing = pdf_bytes[o2 + l2 :]
+            modified_after = (o1 != 0) or (len(trailing.strip()) > 0)
+
+            # Parse DER CMS ContentInfo -> SignedData
+            der_clean = contents.rstrip(b"\x00")
+            try:
+                certs = pkcs7.load_der_pkcs7_certificates(der_clean)
+            except Exception:
+                certs = pkcs7.load_der_pkcs7_certificates(contents)
+
+            content_info, _ = der_decoder.decode(der_clean, asn1Spec=rfc5652.ContentInfo())
+            signed_data, _ = der_decoder.decode(
+                bytes(content_info["content"]), asn1Spec=rfc5652.SignedData()
+            )
+            signer_infos = signed_data["signerInfos"]
+            if len(signer_infos) == 0 or not certs:
+                raise ValueError("No SignerInfo or certificates found in PKCS#7 payload.")
+
+            signer_info = signer_infos[0]
+            digest_oid = str(signer_info["digestAlgorithm"]["algorithm"])
+            hash_name, hash_alg = _DIGEST_OID_MAP.get(digest_oid, ("sha256", hashes.SHA256()))
+
+            computed_digest = hashlib.new(hash_name, signed_data_bytes).digest()
+            sig_bytes = bytes(signer_info["signature"])
+
+            # Find messageDigest & signingTime in signedAttrs
+            signed_attrs = signer_info["signedAttrs"]
+            embedded_digest: Optional[bytes] = None
+            signing_time = pdf_date
+            if signed_attrs.isValue:
+                for attr in signed_attrs:
+                    attr_oid = str(attr["attrType"])
+                    if attr_oid == "1.2.840.113549.1.9.4":  # messageDigest
+                        val_bytes, _ = der_decoder.decode(
+                            bytes(attr["attrValues"][0]), asn1Spec=univ.OctetString()
+                        )
+                        embedded_digest = bytes(val_bytes)
+                    elif attr_oid == "1.2.840.113549.1.9.5":  # signingTime
+                        try:
+                            t_val, _ = der_decoder.decode(bytes(attr["attrValues"][0]))
+                            signing_time = str(t_val)
+                        except Exception:
+                            pass
+
+            digest_matches = embedded_digest == computed_digest if embedded_digest else False
+
+            # Re-encode signedAttrs with SET OF tag (0x31) per RFC 5652 section 5.4
+            attrs_der = der_encoder.encode(signed_attrs)
+            if attrs_der.startswith(b"\xa0"):
+                attrs_der = b"\x31" + attrs_der[1:]
+
+            # Try verifying signature against any certificate in chain
+            verified_cert: Optional[x509.Certificate] = None
+            for cert in certs:
+                pub = cert.public_key()
+                try:
+                    if isinstance(pub, rsa.RSAPublicKey):
+                        pub.verify(sig_bytes, attrs_der, asym_padding.PKCS1v15(), hash_alg)
+                        verified_cert = cert
+                        break
+                    elif isinstance(pub, ec.EllipticCurvePublicKey):
+                        pub.verify(sig_bytes, attrs_der, ec.ECDSA(hash_alg))
+                        verified_cert = cert
+                        break
+                except Exception:
+                    continue
+
+            main_cert = verified_cert or certs[0]
+            signer_cn = _x509_cn(main_cert.subject)
+            issuer_cn = _x509_cn(main_cert.issuer)
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            cert_valid_now = (
+                main_cert.not_valid_before_utc <= now_utc <= main_cert.not_valid_after_utc
+            )
+
+            sig_ok = (verified_cert is not None) and digest_matches and (not modified_after)
+            if modified_after:
+                status = "TAMPERED"
+                detail = "Document bytes were modified after signing."
+            elif verified_cert is None or not digest_matches:
+                status = "INVALID"
+                detail = "Cryptographic digest or signature verification failed."
+            elif not cert_valid_now:
+                status = "EXPIRED"
+                detail = "Signature mathematics valid, but signer certificate is expired/not yet valid."
+            else:
+                status = "VALID"
+                detail = f"Cryptographic signature ({hash_name.upper()}) and ByteRange verified intact."
+
+            results.append(
+                SignatureInfo(
+                    field_name=fname,
+                    signer_name=signer_cn,
+                    issuer_name=issuer_cn,
+                    sign_date=signing_time,
+                    cert_valid_from=main_cert.not_valid_before_utc.strftime("%Y-%m-%d"),
+                    cert_valid_to=main_cert.not_valid_after_utc.strftime("%Y-%m-%d"),
+                    cert_currently_valid=cert_valid_now,
+                    modified_after_signing=modified_after,
+                    signature_valid=sig_ok,
+                    status_label=status,
+                    details=detail,
+                )
+            )
+        except Exception as exc:
+            logger.exception("Error verifying signature %s", fname)
+            results.append(
+                SignatureInfo(
+                    field_name=fname,
+                    signer_name="Parse Error",
+                    issuer_name="Unknown",
+                    sign_date="Unknown",
+                    cert_valid_from="Unknown",
+                    cert_valid_to="Unknown",
+                    cert_currently_valid=False,
+                    modified_after_signing=False,
+                    signature_valid=False,
+                    status_label="INVALID",
+                    details=f"Could not parse signature container: {exc}",
+                )
+            )
+    return results
+
+
+# ----------------------------------------------------------------------
+# Feature 32: Steganography Detector
+# ----------------------------------------------------------------------
+@dataclass
+class StegoFinding:
+    category: str
+    severity: str  # "Clean", "Suspicious", "Detected"
+    location: str
+    description: str
+
+
+@dataclass
+class StegoReport:
+    overall_status: str  # "Clean", "Suspicious", "Detected"
+    images_scanned: int
+    findings: List[StegoFinding] = field(default_factory=list)
+
+
+def scan_pdf_steganography(
+    file_path: str,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> StegoReport:
+    """Sandboxed scanner for LSB steganography, suspicious image metadata, and post-EOF data."""
+    from stegano import lsb  # Lazy load heavy/specialized module
+
+    abs_path = os.path.abspath(file_path)
+    findings: List[StegoFinding] = []
+    overall = "Clean"
+
+    def elevate(level: str) -> None:
+        nonlocal overall
+        rank = {"Clean": 0, "Suspicious": 1, "Detected": 2}
+        if rank[level] > rank[overall]:
+            overall = level
+
+    if progress_cb:
+        progress_cb(0.05, "Checking PDF EOF trailer...")
+
+    # 1. Check for unexpected data appended after final %%EOF marker
+    with open(abs_path, "rb") as f:
+        raw_bytes = f.read()
+
+    eof_idx = raw_bytes.rfind(b"%%EOF")
+    if eof_idx == -1:
+        elevate("Suspicious")
+        findings.append(
+            StegoFinding(
+                category="Structure",
+                severity="Suspicious",
+                location="PDF Trailer",
+                description="Missing %%EOF marker in PDF file.",
+            )
+        )
+    else:
+        after_eof = raw_bytes[eof_idx + 5 :]
+        stripped_after = after_eof.strip(b"\r\n\t \x00")
+        if len(stripped_after) > 0:
+            elevate("Detected")
+            preview = stripped_after[:80].decode("latin-1", errors="replace")
+            findings.append(
+                StegoFinding(
+                    category="Post-EOF Payload",
+                    severity="Detected",
+                    location=f"Offset {eof_idx + 5}",
+                    description=(
+                        f"Found {len(stripped_after)} unexpected byte(s) appended after %%EOF: "
+                        f"{preview!r}"
+                    ),
+                )
+            )
+
+    # 2. Scan embedded images
+    doc = pymupdf.open(abs_path)
+    seen_xrefs = set()
+    image_tasks: List[Tuple[int, int]] = []
+    try:
+        for pno in range(doc.page_count):
+            for img_info in doc.get_page_images(pno, full=True):
+                xref = img_info[0]
+                if xref not in seen_xrefs:
+                    seen_xrefs.add(xref)
+                    image_tasks.append((pno + 1, xref))
+
+        total_imgs = len(image_tasks)
+        for idx, (page_1, xref) in enumerate(image_tasks):
+            if progress_cb:
+                progress_cb(
+                    0.15 + 0.85 * (idx / max(1, total_imgs)),
+                    f"Scanning image {idx + 1} of {total_imgs} (Page {page_1})...",
+                )
+            try:
+                extracted = doc.extract_image(xref)
+                img_bytes = extracted.get("image", b"")
+                ext = extracted.get("ext", "")
+                if not img_bytes:
+                    continue
+
+                with Image.open(io.BytesIO(img_bytes)) as pil_img:
+                    w, h = pil_img.size
+                    if w * h > MAX_STEG_IMAGE_PIXELS:
+                        findings.append(
+                            StegoFinding(
+                                category="Size Guard",
+                                severity="Suspicious",
+                                location=f"Page {page_1}, Image xref {xref}",
+                                description=f"Skipped oversized image ({w}x{h}) for sandbox safety.",
+                            )
+                        )
+                        elevate("Suspicious")
+                        continue
+
+                    # 2a. Check unusual metadata keys
+                    suspicious_keys = [
+                        k
+                        for k in pil_img.info.keys()
+                        if str(k).lower() in ("comment", "description", "software", "usercomment", "xml:com.adobe.xmp")
+                        or len(str(pil_img.info[k])) > 256
+                    ]
+                    if suspicious_keys:
+                        elevate("Suspicious")
+                        findings.append(
+                            StegoFinding(
+                                category="Image Metadata",
+                                severity="Suspicious",
+                                location=f"Page {page_1}, Image xref {xref}",
+                                description=f"Unusual metadata entries in {ext.upper()} stream: {suspicious_keys}",
+                            )
+                        )
+
+                    # 2b. Check stegano LSB payload (pass copy because stegano closes input image)
+                    rgb_img = pil_img.convert("RGB")
+                    arr_for_stats = (
+                        np.asarray(rgb_img, dtype=np.uint8)
+                        if ext.lower() in ("png", "bmp", "tiff")
+                        else None
+                    )
+                    try:
+                        revealed = lsb.reveal(rgb_img.copy())
+                        if revealed and len(str(revealed).strip()) > 0:
+                            elevate("Detected")
+                            snippet = str(revealed)[:120]
+                            findings.append(
+                                StegoFinding(
+                                    category="LSB Steganography",
+                                    severity="Detected",
+                                    location=f"Page {page_1}, Image xref {xref}",
+                                    description=f"Hidden LSB message revealed: {snippet!r}",
+                                )
+                            )
+                    except Exception:
+                        pass
+
+                    # 2c. Statistical LSB anomaly check (for raw/PNG lossless images)
+                    if arr_for_stats is not None:
+                        arr = arr_for_stats
+                        lsb_plane = arr & 1
+                        ones_ratio = float(np.mean(lsb_plane))
+                        # Natural photos rarely have exact 0.5000 uniform LSB across large region + high entropy
+                        if arr.size >= 30_000 and 0.4985 <= ones_ratio <= 0.5015:
+                            # Check variance of local LSB blocks
+                            flat = lsb_plane.reshape(-1)
+                            transitions = float(np.mean(flat[1:] != flat[:-1]))
+                            if 0.495 <= transitions <= 0.505:
+                                elevate("Suspicious")
+                                findings.append(
+                                    StegoFinding(
+                                        category="LSB Statistical Anomaly",
+                                        severity="Suspicious",
+                                        location=f"Page {page_1}, Image xref {xref}",
+                                        description=(
+                                            f"Near-uniform random LSB distribution "
+                                            f"(ratio={ones_ratio:.4f}, transitions={transitions:.4f})."
+                                        ),
+                                    )
+                                )
+            except Exception as exc:
+                logger.warning("Stego scan error on xref %s: %s", xref, exc)
+    finally:
+        doc.close()
+
+    if progress_cb:
+        progress_cb(1.0, f"Scan complete: {overall}")
+
+    if not findings:
+        findings.append(
+            StegoFinding(
+                category="Summary",
+                severity="Clean",
+                location="Entire Document",
+                description="No hidden LSB payloads, suspicious metadata, or post-EOF data detected.",
+            )
+        )
+
+    return StegoReport(
+        overall_status=overall,
+        images_scanned=len(image_tasks),
+        findings=findings,
+    )
+
+
+# ----------------------------------------------------------------------
+# Feature 33: Metadata Stripper
+# ----------------------------------------------------------------------
+METADATA_FIELDS = [
+    ("title", "Title"),
+    ("author", "Author"),
+    ("subject", "Subject"),
+    ("keywords", "Keywords"),
+    ("creator", "Creator Software"),
+    ("producer", "PDF Producer"),
+    ("creationDate", "Creation Date"),
+    ("modDate", "Modification Date"),
+]
+
+
+def read_pdf_metadata(file_path: str) -> Dict[str, str]:
+    """Read standard PDF metadata fields + XMP status."""
+    doc = pymupdf.open(os.path.abspath(file_path))
+    try:
+        meta = dict(doc.metadata or {})
+        out = {key: str(meta.get(key) or "") for key, _ in METADATA_FIELDS}
+        out["xmp"] = "Present" if doc.get_xml_metadata() else ""
+        return out
+    finally:
+        doc.close()
+
+
+def strip_pdf_metadata(
+    file_path: str,
+    output_path: str,
+    fields_to_strip: Optional[List[str]] = None,
+) -> str:
+    """Strip all or selected metadata fields and save clean copy to output_path."""
+    abs_in = os.path.abspath(file_path)
+    abs_out = os.path.abspath(output_path)
+
+    doc = pymupdf.open(abs_in)
+    try:
+        current = dict(doc.metadata or {})
+        if fields_to_strip is None:
+            # Strip everything
+            cleaned = {k: "" for k, _ in METADATA_FIELDS}
+            doc.set_metadata(cleaned)
+            try:
+                doc.del_xml_metadata()
+            except Exception:
+                pass
+        else:
+            cleaned = dict(current)
+            for key in fields_to_strip:
+                if key == "xmp":
+                    try:
+                        doc.del_xml_metadata()
+                    except Exception:
+                        pass
+                else:
+                    cleaned[key] = ""
+            doc.set_metadata(cleaned)
+
+        os.makedirs(os.path.dirname(abs_out) or ".", exist_ok=True)
+        doc.save(abs_out, garbage=4, deflate=True)
+        return abs_out
+    finally:
+        doc.close()
