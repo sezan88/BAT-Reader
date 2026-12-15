@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import tkinter as tk
 from logging.handlers import RotatingFileHandler
 from tkinter import messagebox
 
@@ -16,7 +17,10 @@ if BASE_DIR not in sys.path:
 
 def _configure_logging() -> logging.Logger:
     log_path = os.path.join(os.path.expanduser("~"), ".pdf_studio", "pdf_studio.log")
-    os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+    except Exception:
+        pass
     local_log = os.path.join(BASE_DIR, "pdf_studio.log")
 
     root_logger = logging.getLogger("pdf_studio")
@@ -36,7 +40,44 @@ def _configure_logging() -> logging.Logger:
         except Exception:
             continue
 
+    if not root_logger.handlers:
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setFormatter(fmt)
+        root_logger.addHandler(sh)
+
     return root_logger
+
+
+def _has_file_log() -> bool:
+    return any(isinstance(h, logging.FileHandler) for h in logging.getLogger("pdf_studio").handlers)
+
+
+def _show_error_dialog(title: str, msg: str, app=None) -> None:
+    try:
+        if app is not None and app.winfo_exists():
+            messagebox.showerror(title, msg, parent=app)
+            return
+    except Exception:
+        pass
+    if tk._default_root is not None:
+        try:
+            messagebox.showerror(title, msg)
+            return
+        except Exception:
+            pass
+    tmp = None
+    try:
+        tmp = tk.Tk()
+        tmp.withdraw()
+        messagebox.showerror(title, msg, parent=tmp)
+    except Exception:
+        pass
+    finally:
+        if tmp is not None:
+            try:
+                tmp.destroy()
+            except Exception:
+                pass
 
 
 def _friendly_error_message(exc_value: BaseException) -> str:
@@ -48,7 +89,7 @@ def _friendly_error_message(exc_value: BaseException) -> str:
         return "The requested file could not be found."
     if isinstance(exc_value, MemoryError):
         return "The application ran out of memory for this operation. Try a lower zoom level."
-    if msg:
+    if msg and _has_file_log():
         return "An unexpected error occurred. Details have been saved to the application log."
     return "An unexpected error occurred."
 
@@ -57,22 +98,17 @@ def main() -> None:
     logger = _configure_logging()
     logger.info("Starting PDF Studio...")
 
+    app = None
+
     def handle_exception(exc_type, exc_value, exc_tb) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc_value, exc_tb)
             return
         logger.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
-        try:
-            messagebox.showerror(
-                "Unexpected Error",
-                _friendly_error_message(exc_value),
-            )
-        except Exception:
-            pass
+        _show_error_dialog("Unexpected Error", _friendly_error_message(exc_value), app=app)
 
     sys.excepthook = handle_exception
 
-    app = None
     try:
         from ui.app import PDFStudioApp
 
@@ -103,10 +139,8 @@ def main() -> None:
         app.mainloop()
     except Exception as exc:
         logger.critical("Application initialization failed", exc_info=True)
-        try:
-            messagebox.showerror("Startup Error", _friendly_error_message(exc))
-        except Exception:
-            pass
+        _show_error_dialog("Startup Error", _friendly_error_message(exc), app=app)
+    finally:
         if app is not None:
             try:
                 app.storage.close()
@@ -116,7 +150,6 @@ def main() -> None:
                 app.destroy()
             except Exception:
                 pass
-    finally:
         logger.info("Shutting down PDF Studio.")
         logging.shutdown()
 

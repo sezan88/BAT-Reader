@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, List, Optional
 import customtkinter as ctk
 
 from core.annotations import FONT_FAMILIES, HIGHLIGHT_COLORS
+from ui.icons import ICON_PRIMARY, ICON_RESTING, get_icon
 from ui.themes import COLORS, CTkTooltip, font_body, font_label
 
 
@@ -82,9 +83,20 @@ class Toolbar(ctk.CTkFrame):
         key: Optional[str] = None,
         is_tool: bool = False,
     ) -> ctk.CTkButton:
+        _ICON_MAP = {
+            "open": "open", "save": "save", "undo": "undo", "redo": "redo",
+            "search": "search", "zoom_out": "zoom_out", "zoom_in": "zoom_in",
+            "split_view": "split", "focus": "focus", "present": "present",
+            "settings": "settings", "pointer": "pointer", "select": "select",
+            "highlighter": "highlighter", "pen": "pen", "eraser": "eraser",
+            "text": "text", "image": "image", "sticky": "sticky", "shape": "shape",
+            "tts": "tts",
+        }
+        img = get_icon(_ICON_MAP[key], 18) if key in _ICON_MAP else None
         btn = ctk.CTkButton(
             parent,
-            text=text,
+            text="" if img is not None else text,
+            image=img,
             width=width,
             height=30,
             corner_radius=6,
@@ -122,15 +134,15 @@ class Toolbar(ctk.CTkFrame):
         self._add_divider(p)
 
         # View group
-        self._make_btn(p, "📑", "Toggle Thumbnail Panel", self.cb["toggle_thumbs"], key="thumbs")
         self._make_btn(p, "−", "Zoom Out (Ctrl+-)", self.cb["zoom_out"], width=28, key="zoom_out")
         self.zoom_btn = self._make_btn(
             p, "100%", "Reset Zoom to 100%", self.cb["zoom_reset"], width=48, key="zoom_reset"
         )
         self._make_btn(p, "+", "Zoom In (Ctrl++)", self.cb["zoom_in"], width=28, key="zoom_in")
         self.mode_btn = self._make_btn(
-            p, "🌙 Dark", "Cycle Reading Mode (Dark / Sepia / Light)", self.cb["cycle_mode"], width=74, key="mode"
+            p, "Dark", "Cycle Reading Mode (Dark / Sepia / Light)", self.cb["cycle_mode"], width=74, key="mode"
         )
+        self.mode_btn.configure(image=get_icon("mode_dark", 16), compound="left")
         self._make_btn(p, "◫ Split", "Toggle Split View", self.cb["toggle_split"], width=56, key="split_view")
         self._make_btn(p, "⛶", "Focus / Distraction-Free Mode (F11)", self.cb["focus_mode"], key="focus")
         self._make_btn(p, "▶ Present", "Presentation Mode (F5)", self.cb["present_mode"], width=72, key="present")
@@ -227,8 +239,9 @@ class Toolbar(ctk.CTkFrame):
         self.zoom_btn.configure(text=f"{int(round(zoom * 100))}%")
 
     def update_mode_label(self, mode: str) -> None:
-        labels = {"dark": "🌙 Dark", "sepia": "📜 Sepia", "light": "☀ Light"}
-        self.mode_btn.configure(text=labels.get(mode, "🌙 Dark"))
+        labels = {"dark": "Dark", "sepia": "Sepia", "light": "Light"}
+        icon_name = f"mode_{mode}" if mode in labels else "mode_dark"
+        self.mode_btn.configure(text=labels.get(mode, "Dark"), image=get_icon(icon_name, 16), compound="left")
 
     def set_split_active(self, active: bool) -> None:
         btn = self._action_buttons.get("split_view")
@@ -247,46 +260,50 @@ class Toolbar(ctk.CTkFrame):
         if sig == getattr(self, "_last_doc_sig", None):
             return
         self._last_doc_sig = sig
-        state_doc = "normal" if has_doc else "disabled"
-        for key in (
-            "save",
-            "save_as",
-            "split",
-            "export_img",
-            "search",
-            "zoom_out",
-            "zoom_reset",
-            "zoom_in",
-            "split_view",
-            "focus",
-            "present",
-            "screenshot",
-            "tts",
-            "translate",
-            "sync",
-        ):
-            btn = self._action_buttons.get(key)
-            if btn:
+
+        btn_sig = (has_doc, can_undo, can_redo)
+        if btn_sig != getattr(self, "_last_btn_sig", None):
+            self._last_btn_sig = btn_sig
+            state_doc = "normal" if has_doc else "disabled"
+            for key in (
+                "save",
+                "save_as",
+                "split",
+                "export_img",
+                "search",
+                "zoom_out",
+                "zoom_reset",
+                "zoom_in",
+                "split_view",
+                "focus",
+                "present",
+                "screenshot",
+                "tts",
+                "translate",
+                "sync",
+            ):
+                btn = self._action_buttons.get(key)
+                if btn:
+                    btn.configure(
+                        state=state_doc,
+                        text_color=COLORS["text_primary"] if has_doc else COLORS["text_disabled"],
+                    )
+            for btn in self._tool_buttons.values():
                 btn.configure(
                     state=state_doc,
                     text_color=COLORS["text_primary"] if has_doc else COLORS["text_disabled"],
                 )
-        for btn in self._tool_buttons.values():
-            btn.configure(
-                state=state_doc,
-                text_color=COLORS["text_primary"] if has_doc else COLORS["text_disabled"],
-            )
 
-        if "undo" in self._action_buttons:
-            self._action_buttons["undo"].configure(
-                state="normal" if (has_doc and can_undo) else "disabled",
-                text_color=COLORS["text_primary"] if (has_doc and can_undo) else COLORS["text_disabled"],
-            )
-        if "redo" in self._action_buttons:
-            self._action_buttons["redo"].configure(
-                state="normal" if (has_doc and can_redo) else "disabled",
-                text_color=COLORS["text_primary"] if (has_doc and can_redo) else COLORS["text_disabled"],
-            )
+            if "undo" in self._action_buttons:
+                self._action_buttons["undo"].configure(
+                    state="normal" if (has_doc and can_undo) else "disabled",
+                    text_color=COLORS["text_primary"] if (has_doc and can_undo) else COLORS["text_disabled"],
+                )
+            if "redo" in self._action_buttons:
+                self._action_buttons["redo"].configure(
+                    state="normal" if (has_doc and can_redo) else "disabled",
+                    text_color=COLORS["text_primary"] if (has_doc and can_redo) else COLORS["text_disabled"],
+                )
 
         prev_total = getattr(self, "_cur_total", -1)
         self._cur_page = page_num
@@ -338,17 +355,20 @@ class Toolbar(ctk.CTkFrame):
         cur = getattr(self, "_cur_page", 0)
         tot = getattr(self, "_cur_total", 0)
 
-        ctk.CTkButton(
+        prev_btn = ctk.CTkButton(
             c,
-            text="◀ Prev",
-            width=66,
+            text="",
+            image=get_icon("prev", 16, ICON_PRIMARY),
+            width=34,
             height=24,
             fg_color=COLORS["surface"],
             hover_color=COLORS["btn_hover"],
             font=font_body(),
             state="normal" if tot > 0 else "disabled",
             command=self.cb["prev_page"],
-        ).pack(side="left", padx=(4, 4), pady=4)
+        )
+        prev_btn.pack(side="left", padx=(4, 4), pady=4)
+        CTkTooltip(prev_btn, "Previous Page")
 
         page_entry = ctk.CTkEntry(
             c,
@@ -380,17 +400,34 @@ class Toolbar(ctk.CTkFrame):
         )
         self._nav_total_lbl.pack(side="left", padx=(2, 6))
 
-        ctk.CTkButton(
+        next_btn = ctk.CTkButton(
             c,
-            text="Next ▶",
-            width=66,
+            text="",
+            image=get_icon("next", 16, ICON_PRIMARY),
+            width=34,
             height=24,
             fg_color=COLORS["surface"],
             hover_color=COLORS["btn_hover"],
             font=font_body(),
             state="normal" if tot > 0 else "disabled",
             command=self.cb["next_page"],
-        ).pack(side="left", padx=4)
+        )
+        next_btn.pack(side="left", padx=4)
+        CTkTooltip(next_btn, "Next Page")
+
+        thumbs_btn = ctk.CTkButton(
+            c,
+            text="",
+            image=get_icon("thumbs", 16, ICON_PRIMARY),
+            width=34,
+            height=24,
+            fg_color=COLORS["surface"],
+            hover_color=COLORS["btn_hover"],
+            font=font_body(),
+            command=self.cb["toggle_thumbs"],
+        )
+        thumbs_btn.pack(side="left", padx=(4, 4), pady=4)
+        CTkTooltip(thumbs_btn, "Toggle Thumbnail Panel (Ctrl+B)")
 
         ctk.CTkButton(
             c,

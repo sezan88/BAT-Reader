@@ -1646,25 +1646,40 @@ class ReaderPanel(ctk.CTkFrame):
     def _open_textbox_editor(self, tb: TextBoxAnnot, is_new: bool = False) -> None:
         self._close_inline_editor(commit=True)
         cx, cy = self._pdf_to_canvas(tb.page, tb.x, tb.y)
+        paper_bg = {"dark": "#1e1e2e", "sepia": "#f4ecd8", "light": "#ffffff"}.get(
+            self.reading_mode, "#1e1e2e"
+        )
         txt = tk.Text(
             self.canvas,
-            width=24,
-            height=3,
-            bg="#ffffff",
+            width=26,
+            height=max(2, min(10, tb.text.count("\n") + 2)),
+            bg=paper_bg,
             fg=tb.color,
             insertbackground=tb.color,
             font=(tb.font_family, max(9, int(tb.font_size * self.zoom))),
-            bd=2,
-            relief="solid",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground="#e94560",
+            highlightcolor="#e94560",
             wrap="word",
         )
         txt.insert("1.0", tb.text)
         txt.focus_set()
 
+        def _auto_resize(_event=None) -> None:
+            if not txt.winfo_exists():
+                return
+            lines = txt.get("1.0", "end").count("\n")
+            txt.configure(height=max(2, min(12, lines + 1)))
+
+        txt.bind("<KeyRelease>", _auto_resize)
+
         def commit(_event=None) -> None:
             if not txt.winfo_exists():
                 return
             content = txt.get("1.0", "end").rstrip("\n")
+            w_px = max(40, txt.winfo_width())
+            h_px = max(24, txt.winfo_height())
             self._destroy_inline_widget()
             if content.strip():
                 tb.text = content
@@ -1674,10 +1689,16 @@ class ReaderPanel(ctk.CTkFrame):
                 tb.bold = self.tool_state.text_bold
                 tb.italic = self.tool_state.text_italic
                 tb.underline = self.tool_state.text_underline
+                tb.width = max(tb.width, w_px / max(0.25, self.zoom))
+                tb.height = max(20.0, h_px / max(0.25, self.zoom))
                 if self.doc:
                     self.doc.push_undo_state()
-            elif self.doc and is_new:
+            elif self.doc:
                 self.doc.annotations.remove_by_id(tb.id)
+                if self._selected_annot_id == tb.id:
+                    self._selected_annot_id = None
+                if not is_new:
+                    self.doc.push_undo_state()
             self.redraw_canvas()
             if self.on_annotations_changed:
                 self.on_annotations_changed()

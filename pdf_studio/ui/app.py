@@ -353,6 +353,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.bind("<Control-F>", lambda _e: self.open_search())
         self.bind("<Control-w>", lambda _e: self.close_active_tab())
         self.bind("<Control-W>", lambda _e: self.close_active_tab())
+        self.bind("<Control-b>", lambda _e: self.toggle_thumbnails())
+        self.bind("<Control-B>", lambda _e: self.toggle_thumbnails())
         self.bind("<Control-plus>", lambda _e: self.zoom_in())
         self.bind("<Control-equal>", lambda _e: self.zoom_in())
         self.bind("<Control-KP_Add>", lambda _e: self.zoom_in())

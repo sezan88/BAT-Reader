@@ -14,6 +14,7 @@ import customtkinter as ctk
 from PIL import ImageTk
 
 from core.pdf_engine import PDFDocumentWrapper
+from ui.icons import ICON_RESTING, get_icon
 from ui.themes import COLORS, CTkTooltip, font_body, font_label
 
 logger = logging.getLogger("pdf_studio.thumbnails")
@@ -95,7 +96,8 @@ class ThumbnailPanel(ctk.CTkFrame):
 
         self.del_btn = ctk.CTkButton(
             header,
-            text="🗑",
+            text="",
+            image=get_icon("trash", 15, ICON_RESTING),
             width=28,
             height=24,
             fg_color="transparent",

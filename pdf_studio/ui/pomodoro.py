@@ -13,6 +13,7 @@ from typing import Callable, Optional
 import customtkinter as ctk
 
 from db.storage import StorageManager
+from ui.icons import ICON_PRIMARY, ICON_RESTING, get_icon
 from ui.themes import COLORS, font_body, font_heading, font_label
 
 logger = logging.getLogger("pdf_studio.pomodoro")
@@ -264,7 +265,8 @@ class PomodoroPopup(ctk.CTkFrame):
 
         ctk.CTkButton(
             header,
-            text="✕",
+            text="",
+            image=get_icon("close", 14, ICON_RESTING),
             width=26,
             height=24,
             fg_color="transparent",
@@ -293,7 +295,7 @@ class PomodoroPopup(ctk.CTkFrame):
         cyc_row = ctk.CTkFrame(self, fg_color="transparent")
         cyc_row.pack(fill="x", padx=12, pady=(0, 4))
         ctk.CTkLabel(cyc_row, text="Cycles", font=font_body(), text_color=COLORS["text_secondary"]).pack(side="left", padx=(3, 8))
-        self.cycle_minus = ctk.CTkButton(cyc_row, text="−", width=26, height=24, fg_color=COLORS["surface"],
+        self.cycle_minus = ctk.CTkButton(cyc_row, text="", image=get_icon("zoom_out", 14, ICON_PRIMARY), width=26, height=24, fg_color=COLORS["surface"],
                                          hover_color=COLORS["btn_hover"], command=lambda: self._bump_cycles(-1))
         self.cycle_minus.pack(side="left", padx=2)
         self.cycle_entry = ctk.CTkEntry(cyc_row, width=44, height=24, justify="center", font=font_body())
@@ -301,7 +303,7 @@ class PomodoroPopup(ctk.CTkFrame):
         self.cycle_entry.pack(side="left", padx=2)
         self.cycle_entry.bind("<Return>", self._commit_cycle_entry)
         self.cycle_entry.bind("<FocusOut>", self._commit_cycle_entry)
-        self.cycle_plus = ctk.CTkButton(cyc_row, text="+", width=26, height=24, fg_color=COLORS["surface"],
+        self.cycle_plus = ctk.CTkButton(cyc_row, text="", image=get_icon("zoom_in", 14, ICON_PRIMARY), width=26, height=24, fg_color=COLORS["surface"],
                                         hover_color=COLORS["btn_hover"], command=lambda: self._bump_cycles(1))
         self.cycle_plus.pack(side="left", padx=2)
 
