@@ -18,6 +18,7 @@ import pymupdf
 from PIL import Image
 
 from core.annotations import (
+    MAX_PAYLOAD_BYTES,
     AnnotationManager,
     HighlightAnnot,
     ImageAnnot,
@@ -248,7 +249,13 @@ class PDFDocumentWrapper:
                     self._annotation_load_status = "missing"
                     return
                 raw = self._doc.embfile_get(EMBEDDED_ANNOT_NAME)
-                items = json.loads(raw.decode("utf-8"))
+                if len(raw) > MAX_PAYLOAD_BYTES:
+                    raise ValueError(f"Embedded annotation payload exceeds {MAX_PAYLOAD_BYTES} bytes.")
+
+                def _reject_const(c: str) -> None:
+                    raise ValueError(f"Invalid JSON constant: {c}")
+
+                items = json.loads(raw.decode("utf-8"), parse_constant=_reject_const)
                 if not isinstance(items, list):
                     raise ValueError("Embedded annotation payload is not a JSON list.")
                 res = self.annotations.load_json_list(items)

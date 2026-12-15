@@ -14,6 +14,16 @@ from typing import Any, Dict, List, Optional, Tuple
 from PIL import Image
 
 
+MAX_ANNOTATIONS = 5000
+MAX_PEN_POINTS = 20000
+MAX_TEXT_CHARS = 20000
+MAX_RECTS_PER_HIGHLIGHT = 2000
+MAX_TOTAL_IMAGE_BYTES = 100 * 1024 * 1024
+MAX_IMAGE_PIXELS = 50_000_000
+MAX_PAYLOAD_BYTES = 128 * 1024 * 1024
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
 HIGHLIGHT_COLORS: Dict[str, str] = {
     "Yellow": "#FFFF99",
     "Green": "#CCFFCC",
@@ -340,6 +350,10 @@ class ImageAnnot:
             with Image.open(io.BytesIO(raw_bytes)) as pil_img:
                 fmt = (pil_img.format or "").upper()
                 pil_img.verify()
+            with Image.open(io.BytesIO(raw_bytes)) as pil_img2:
+                pw, ph = pil_img2.size
+                if pw <= 0 or ph <= 0 or pw * ph > MAX_IMAGE_PIXELS:
+                    raise ValueError(f"Image pixel count exceeds limit ({pw}x{ph}).")
             if fmt and fmt not in SUPPORTED_IMAGE_FORMATS:
                 raise ValueError(f"Unsupported image format: {fmt}")
         except ValueError:
@@ -531,6 +545,74 @@ def annotation_from_dict(data: Dict[str, Any]) -> AnyAnnotation:
     if cls is None:
         raise ValueError(f"Unknown annotation kind: {kind!r}")
     return cls.from_dict(data)
+
+
+def validate_annotation(annot: AnyAnnotation) -> None:
+    """Validate annotation fields, finiteness, and resource bounds."""
+    if not isinstance(annot.id, str) or not annot.id or len(annot.id) > 64:
+        raise ValueError(f"Invalid annotation id: {annot.id!r}")
+    if not isinstance(annot.page, int) or isinstance(annot.page, bool) or not (0 <= annot.page <= 1_000_000):
+        raise ValueError(f"Invalid page index: {annot.page!r}")
+
+    def _chk_num(val: float, name: str, lo: float = -1e6, hi: float = 1e6) -> None:
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or not (lo <= val <= hi):
+            raise ValueError(f"Invalid {name}: {val!r}")
+
+    if isinstance(annot, HighlightAnnot):
+        if not annot.rects or len(annot.rects) > MAX_RECTS_PER_HIGHLIGHT:
+            raise ValueError("Invalid highlight rect count.")
+        for r in annot.rects:
+            if not isinstance(r, (list, tuple)) or len(r) != 4:
+                raise ValueError("Highlight rect must have 4 elements.")
+            for v in r:
+                _chk_num(v, "rect_coord")
+        _chk_num(annot.opacity, "opacity", 0.0, 1.0)
+        if not _HEX_COLOR_RE.match(annot.color):
+            raise ValueError(f"Invalid highlight color: {annot.color!r}")
+    elif isinstance(annot, PenStrokeAnnot):
+        if len(annot.points) < 2 or len(annot.points) > MAX_PEN_POINTS:
+            raise ValueError("Invalid pen point count.")
+        for pt in annot.points:
+            if not isinstance(pt, (list, tuple)) or len(pt) != 2:
+                raise ValueError("Pen point must be a 2-tuple.")
+            _chk_num(pt[0], "point_x")
+            _chk_num(pt[1], "point_y")
+        _chk_num(annot.width, "pen_width", 0.1, 100.0)
+        if not _HEX_COLOR_RE.match(annot.color):
+            raise ValueError(f"Invalid pen color: {annot.color!r}")
+    elif isinstance(annot, TextBoxAnnot):
+        _chk_num(annot.x, "x")
+        _chk_num(annot.y, "y")
+        _chk_num(annot.width, "width", 1e-6, 1e5)
+        _chk_num(annot.height, "height", 1e-6, 1e5)
+        _chk_num(annot.font_size, "font_size", 4.0, 200.0)
+        if not isinstance(annot.text, str) or len(annot.text) > MAX_TEXT_CHARS:
+            raise ValueError("TextBox text exceeds limit.")
+        if not _HEX_COLOR_RE.match(annot.color):
+            raise ValueError(f"Invalid textbox color: {annot.color!r}")
+    elif isinstance(annot, ImageAnnot):
+        _chk_num(annot.x, "x")
+        _chk_num(annot.y, "y")
+        _chk_num(annot.width, "width", 1e-6, 1e5)
+        _chk_num(annot.height, "height", 1e-6, 1e5)
+    elif isinstance(annot, StickyNoteAnnot):
+        _chk_num(annot.x, "x")
+        _chk_num(annot.y, "y")
+        if not isinstance(annot.text, str) or len(annot.text) > MAX_TEXT_CHARS:
+            raise ValueError("StickyNote text exceeds limit.")
+    elif isinstance(annot, ShapeAnnot):
+        if annot.shape_type not in {"rect", "ellipse", "line", "arrow"}:
+            raise ValueError(f"Invalid shape_type: {annot.shape_type!r}")
+        _chk_num(annot.x0, "x0")
+        _chk_num(annot.y0, "y0")
+        _chk_num(annot.x1, "x1")
+        _chk_num(annot.y1, "y1")
+        _chk_num(annot.stroke_width, "stroke_width", 0.1, 100.0)
+        _chk_num(annot.fill_opacity, "fill_opacity", 0.0, 1.0)
+        if not _HEX_COLOR_RE.match(annot.border_color):
+            raise ValueError(f"Invalid border_color: {annot.border_color!r}")
+        if annot.fill_color and not _HEX_COLOR_RE.match(annot.fill_color):
+            raise ValueError(f"Invalid fill_color: {annot.fill_color!r}")
 
 
 class AnnotationManager:
@@ -758,22 +840,34 @@ class AnnotationManager:
         new_pages: Dict[int, List[AnyAnnotation]] = {}
         seen_ids: set[str] = set()
         loaded_count = 0
+        total_image_bytes = 0
         rejected: List[Dict[str, Any]] = []
 
         for idx, item in enumerate(items):
             try:
+                if loaded_count >= MAX_ANNOTATIONS:
+                    raise ValueError(f"Annotation count exceeds MAX_ANNOTATIONS ({MAX_ANNOTATIONS}).")
                 if not isinstance(item, dict):
                     raise ValueError(f"Record at index {idx} is not a JSON object.")
                 annot = annotation_from_dict(item)
-                if annot.page < 0:
-                    raise ValueError(f"Negative page index: {annot.page}")
+                validate_annotation(annot)
+                if isinstance(annot, ImageAnnot):
+                    if total_image_bytes + len(annot.image_bytes) > MAX_TOTAL_IMAGE_BYTES:
+                        raise ValueError("Cumulative image bytes exceed MAX_TOTAL_IMAGE_BYTES.")
+                    total_image_bytes += len(annot.image_bytes)
                 if not annot.id or annot.id in seen_ids:
                     raise ValueError(f"Missing or duplicate annotation ID: {annot.id!r}")
                 seen_ids.add(annot.id)
                 new_pages.setdefault(annot.page, []).append(annot)
                 loaded_count += 1
             except Exception as exc:
-                rejected.append({"index": idx, "record": item, "error": str(exc)})
+                rec_entry: Dict[str, Any] = {"index": idx, "error": str(exc)}
+                try:
+                    if len(json.dumps(item, default=str)) <= 1_048_576:
+                        rec_entry["record"] = item
+                except Exception:
+                    pass
+                rejected.append(rec_entry)
 
         self._pages = new_pages
         self.dirty = len(rejected) > 0
