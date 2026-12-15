@@ -10,6 +10,8 @@ import json
 import logging
 import os
 import re
+import tempfile
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -41,6 +43,14 @@ def _app_data_dir() -> str:
     return base
 
 
+class VaultUnavailableError(RuntimeError):
+    """Raised when OS keyring is unavailable and secrets cannot be stored securely."""
+
+
+class VaultCorruptError(RuntimeError):
+    """Raised when the encrypted vault is corrupted and was quarantined."""
+
+
 class SecretVault:
     """Stores sensitive API keys encrypted with Fernet; master key kept in OS keyring."""
 
@@ -48,9 +58,18 @@ class SecretVault:
         self._dir = vault_dir or _app_data_dir()
         os.makedirs(self._dir, exist_ok=True)
         self._vault_path = os.path.join(self._dir, "secrets.enc")
-        self._fernet = Fernet(self._get_or_create_master_key())
+        self.available: bool = False
+        self._corrupt_detected: bool = False
+        self._fernet: Optional[Fernet] = None
+        key = self._get_or_create_master_key()
+        if key is not None:
+            try:
+                self._fernet = Fernet(key)
+                self.available = True
+            except Exception as exc:
+                logger.error("Failed initializing Fernet vault: %s", exc)
 
-    def _get_or_create_master_key(self) -> bytes:
+    def _get_or_create_master_key(self) -> Optional[bytes]:
         try:
             stored = keyring.get_password(KEYRING_SERVICE, KEYRING_FERNET_USER)
             if stored:
@@ -59,13 +78,21 @@ class SecretVault:
             keyring.set_password(KEYRING_SERVICE, KEYRING_FERNET_USER, key.decode("utf-8"))
             return key
         except Exception as exc:
-            logger.warning("Keyring unavailable, using local machine-derived key: %s", exc)
-            # Machine-scoped fallback (never stores plaintext secrets)
-            seed = f"{os.path.expanduser('~')}|PDFStudioVault|{os.name}".encode("utf-8")
-            digest = hashlib.sha256(seed).digest()
-            return base64.urlsafe_b64encode(digest)
+            logger.warning("OS keyring unavailable; SecretVault disabled: %s", exc)
+            return None
+
+    def _quarantine_corrupt_vault(self) -> None:
+        self._corrupt_detected = True
+        try:
+            if os.path.exists(self._vault_path):
+                dst = f"{self._vault_path}.corrupt-{int(time.time())}"
+                os.replace(self._vault_path, dst)
+        except Exception as exc:
+            logger.warning("Failed quarantining corrupt vault: %s", exc)
 
     def _load_all(self) -> Dict[str, str]:
+        if not self.available or self._fernet is None:
+            return {}
         if not os.path.exists(self._vault_path):
             return {}
         try:
@@ -75,22 +102,50 @@ class SecretVault:
                 return {}
             dec = self._fernet.decrypt(enc)
             data = json.loads(dec.decode("utf-8"))
-            return data if isinstance(data, dict) else {}
-        except InvalidToken:
-            logger.error("Encrypted vault token invalid or corrupted.")
+            if not isinstance(data, dict):
+                logger.error("Encrypted vault JSON is not a dict; quarantining.")
+                self._quarantine_corrupt_vault()
+                return {}
+            return data
+        except (InvalidToken, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            logger.error("Encrypted vault invalid or corrupted (%s); quarantining.", exc)
+            self._quarantine_corrupt_vault()
             return {}
         except Exception as exc:
             logger.error("Failed reading encrypted vault: %s", exc)
             return {}
 
     def _save_all(self, data: Dict[str, str]) -> None:
+        if not self.available or self._fernet is None:
+            raise VaultUnavailableError("Secure storage (OS keyring) is unavailable; the key was not saved.")
         raw = json.dumps(data).encode("utf-8")
         enc = self._fernet.encrypt(raw)
-        with open(self._vault_path, "wb") as f:
-            f.write(enc)
+        fd, tmp_path = tempfile.mkstemp(dir=self._dir, prefix=".secrets_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(enc)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, self._vault_path)
+            try:
+                os.chmod(self._vault_path, 0o600)
+            except Exception:
+                pass
+        except Exception:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
+            raise
 
     def set_secret(self, name: str, value: str) -> None:
+        if not self.available:
+            raise VaultUnavailableError("Secure storage (OS keyring) is unavailable; the key was not saved.")
+        self._corrupt_detected = False
         data = self._load_all()
+        if self._corrupt_detected:
+            raise VaultCorruptError("Encrypted vault was corrupted and quarantined; refusing to overwrite.")
         if value:
             data[name] = value
         else:
@@ -98,6 +153,8 @@ class SecretVault:
         self._save_all(data)
 
     def get_secret(self, name: str, default: str = "") -> str:
+        if not self.available:
+            return default
         return self._load_all().get(name, default)
 
     @staticmethod
@@ -111,8 +168,8 @@ class SecretVault:
                 except Exception:
                     pass
         except Exception as exc:
-            logger.warning("Keyring OAuth save fallback: %s", exc)
-            SecretVault().set_secret("gdrive_oauth_token_fallback", token_json)
+            logger.warning("OS keyring unavailable for OAuth token save: %s", exc)
+            raise VaultUnavailableError("Secure storage (OS keyring) is unavailable; the key was not saved.") from exc
 
     @staticmethod
     def load_oauth_token() -> str:
@@ -120,9 +177,9 @@ class SecretVault:
             tok = keyring.get_password(KEYRING_SERVICE, KEYRING_GDRIVE_USER)
             if tok:
                 return tok
-        except Exception:
-            pass
-        return SecretVault().get_secret("gdrive_oauth_token_fallback", "")
+        except Exception as exc:
+            logger.warning("OS keyring unavailable for OAuth token load: %s", exc)
+        return ""
 
 
 # ----------------------------------------------------------------------
