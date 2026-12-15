@@ -172,9 +172,6 @@ def export_page_as_image(
     progress_cb: ProgressCallback = None,
 ) -> str:
     """Render a PDF page at specified DPI (72, 150, 300) and save via Pillow."""
-    from core.pdf_engine import PDFDocumentWrapper  # local type guard
-
-    _ = PDFDocumentWrapper
     if dpi not in (72, 150, 300):
         dpi = max(72, min(600, int(dpi)))
 
@@ -184,8 +181,10 @@ def export_page_as_image(
     zoom = dpi / 72.0
     try:
         img = doc_wrapper.render_page_with_annotations(
-            page_index_0, zoom=zoom, reading_mode="light"
+            page_index_0, zoom=zoom, reading_mode="light", max_zoom=600.0 / 72.0
         )
+        page_w_pt = max(1.0, doc_wrapper.get_page_size(page_index_0)[0])
+        actual_dpi = max(72, round(img.width / page_w_pt * 72.0))
 
         if progress_cb:
             progress_cb(0.7, f"Encoding {fmt.upper()} image...")
@@ -194,9 +193,9 @@ def export_page_as_image(
         os.makedirs(os.path.dirname(out_abs) or ".", exist_ok=True)
         pil_fmt = "JPEG" if fmt.upper() in ("JPG", "JPEG") else "PNG"
         if pil_fmt == "JPEG":
-            img.save(out_abs, format="JPEG", quality=95, dpi=(dpi, dpi))
+            img.save(out_abs, format="JPEG", quality=95, dpi=(actual_dpi, actual_dpi))
         else:
-            img.save(out_abs, format="PNG", dpi=(dpi, dpi))
+            img.save(out_abs, format="PNG", dpi=(actual_dpi, actual_dpi))
 
         if progress_cb:
             progress_cb(1.0, "Export complete!")

@@ -689,7 +689,11 @@ class PDFDocumentWrapper:
                     logger.warning("Ignoring invalid pdf_studio_baked_images.json: %s", exc)
 
     def render_page_with_annotations(
-        self, page_num: int, zoom: float = 1.0, reading_mode: str = "dark"
+        self,
+        page_num: int,
+        zoom: float = 1.0,
+        reading_mode: str = "dark",
+        max_zoom: float = 4.0,
     ) -> Image.Image:
         """Render a single page with all current annotations composited, without caching."""
         with self._lock:
@@ -698,7 +702,7 @@ class PDFDocumentWrapper:
                 raise PDFStudioError(f"Page {page_num + 1} is out of range.")
             if not math.isfinite(zoom):
                 zoom = 1.0
-            eff_zoom = max(0.25, min(4.0, float(zoom)))
+            eff_zoom = max(0.25, min(max_zoom, float(zoom)))
 
             tmp = pymupdf.open()
             try:
@@ -713,8 +717,6 @@ class PDFDocumentWrapper:
                         eff_zoom = math.sqrt(max_pixels / (rect.width * rect.height))
                 mat = pymupdf.Matrix(eff_zoom, eff_zoom)
                 pix = page.get_pixmap(matrix=mat, alpha=False)
-                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-
                 photo_boxes_px: List[Tuple[int, int, int, int]] = []
                 if reading_mode == "dark":
                     try:
@@ -731,10 +733,11 @@ class PDFDocumentWrapper:
                                 )
                     except Exception:
                         pass
-
-                return apply_reading_mode(img, reading_mode, photo_boxes_px=photo_boxes_px)
             finally:
                 tmp.close()
+
+        img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        return apply_reading_mode(img, reading_mode, photo_boxes_px=photo_boxes_px)
 
     @staticmethod
     def _strip_previous_studio_annots(doc: pymupdf.Document) -> Dict[str, Dict[str, Any]]:
