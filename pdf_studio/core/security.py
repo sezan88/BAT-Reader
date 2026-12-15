@@ -759,12 +759,26 @@ METADATA_FIELDS = [
 
 
 def read_pdf_metadata(file_path: str) -> Dict[str, str]:
-    """Read standard PDF metadata fields + XMP status."""
+    """Read standard PDF metadata fields, XMP, custom Info keys, and embedded files."""
     doc = pymupdf.open(os.path.abspath(file_path))
     try:
         meta = dict(doc.metadata or {})
         out = {key: str(meta.get(key) or "") for key, _ in METADATA_FIELDS}
         out["xmp"] = "Present" if doc.get_xml_metadata() else ""
+        std_keys = {k for k, _ in METADATA_FIELDS}
+        custom_count = 0
+        try:
+            info_xref = doc.xref_get_key(-1, "Info")
+            if info_xref[0] == "xref":
+                xref_num = int(info_xref[1].split()[0])
+                for k in doc.xref_get_keys(xref_num):
+                    if k.lower() not in std_keys and k not in ("CreationDate", "ModDate"):
+                        custom_count += 1
+        except Exception:
+            pass
+        out["custom"] = f"{custom_count} key(s)" if custom_count > 0 else ""
+        ec = doc.embfile_count()
+        out["embedded_files"] = f"{ec} file(s)" if ec > 0 else ""
         return out
     finally:
         doc.close()
@@ -775,37 +789,96 @@ def strip_pdf_metadata(
     output_path: str,
     fields_to_strip: Optional[List[str]] = None,
 ) -> str:
-    """Strip all or selected metadata fields and save clean copy to output_path."""
+    """Strip all or selected metadata fields and save clean copy to output_path.
+
+    Note: the PDF trailer /ID is not removed.
+    """
     abs_in = os.path.abspath(file_path)
     abs_out = os.path.abspath(output_path)
+    if abs_in == abs_out:
+        raise ValueError("Output must differ from input")
+    try:
+        if os.path.exists(abs_out) and os.path.samefile(abs_in, abs_out):
+            raise ValueError("Output must differ from input")
+    except ValueError:
+        raise
+    except Exception:
+        pass
+
+    out_dir = os.path.dirname(abs_out) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".strip_", suffix=".pdf")
+    os.close(fd)
 
     doc = pymupdf.open(abs_in)
     try:
-        current = dict(doc.metadata or {})
         if fields_to_strip is None:
-            # Strip everything
-            cleaned = {k: "" for k, _ in METADATA_FIELDS}
-            doc.set_metadata(cleaned)
-            try:
-                doc.del_xml_metadata()
-            except Exception:
-                pass
+            doc.scrub(
+                metadata=True,
+                xml_metadata=True,
+                attached_files=True,
+                embedded_files=True,
+                thumbnails=True,
+                javascript=True,
+                clean_pages=False,
+                hidden_text=False,
+                redactions=False,
+                remove_links=False,
+                reset_fields=False,
+                reset_responses=False,
+            )
+            doc.set_metadata({k: "" for k, _ in METADATA_FIELDS})
         else:
+            current = dict(doc.metadata or {})
             cleaned = dict(current)
             for key in fields_to_strip:
                 if key == "xmp":
                     try:
                         doc.del_xml_metadata()
-                    except Exception as exc:
-                        # lsb.reveal raises IndexError/ValueError when no stegano terminator is present
-                        if "impossible" not in str(exc).lower():
-                            logger.debug("LSB reveal note on xref %s: %s", xref, exc)
+                    except Exception:
+                        pass
+                elif key == "embedded_files":
+                    for name in list(doc.embfile_names()):
+                        doc.embfile_del(name)
+                elif key == "custom":
+                    std_keys = {k for k, _ in METADATA_FIELDS}
+                    try:
+                        info_xref = doc.xref_get_key(-1, "Info")
+                        if info_xref[0] == "xref":
+                            xref_num = int(info_xref[1].split()[0])
+                            for k in list(doc.xref_get_keys(xref_num)):
+                                if k.lower() not in std_keys and k not in ("CreationDate", "ModDate"):
+                                    doc.xref_set_key(xref_num, k, "null")
+                    except Exception:
+                        pass
                 else:
                     cleaned[key] = ""
             doc.set_metadata(cleaned)
 
-        os.makedirs(os.path.dirname(abs_out) or ".", exist_ok=True)
-        doc.save(abs_out, garbage=4, deflate=True)
-        return abs_out
+        doc.save(tmp_path, garbage=4, deflate=True)
     finally:
         doc.close()
+
+    try:
+        vdoc = pymupdf.open(tmp_path)
+        try:
+            if fields_to_strip is None:
+                vmeta = vdoc.metadata or {}
+                for k, _ in METADATA_FIELDS:
+                    if vmeta.get(k):
+                        raise RuntimeError(f"Metadata strip verification failed: {k} not empty")
+                if vdoc.get_xml_metadata():
+                    raise RuntimeError("Metadata strip verification failed: XMP still present")
+                if vdoc.embfile_count() != 0:
+                    raise RuntimeError("Metadata strip verification failed: embedded files remain")
+        finally:
+            vdoc.close()
+        os.replace(tmp_path, abs_out)
+        return abs_out
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        raise

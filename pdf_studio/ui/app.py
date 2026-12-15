@@ -2175,7 +2175,12 @@ class MetadataStripDialog(_BaseModal):
     def __init__(self, parent: tk.Widget, file_path: str) -> None:
         super().__init__(parent, "Metadata Stripper", 560, 500)
         self.file_path = file_path
-        meta = read_pdf_metadata(file_path)
+        try:
+            meta = read_pdf_metadata(file_path)
+        except Exception as exc:
+            messagebox.showerror("Metadata Error", f"Could not read metadata: {exc}", parent=parent)
+            self.destroy()
+            return
 
         ctk.CTkLabel(self, text="PDF Metadata Inspector", font=font_heading()).pack(
             anchor="w", padx=18, pady=(14, 4)
@@ -2185,13 +2190,25 @@ class MetadataStripDialog(_BaseModal):
             text="Select individual metadata fields to strip, or remove all at once:",
             font=font_body(),
             text_color=COLORS["text_secondary"],
-        ).pack(anchor="w", padx=18, pady=(0, 8))
+        ).pack(anchor="w", padx=18, pady=(0, 2))
+        ctk.CTkLabel(
+            self,
+            text="Strip All also removes embedded files, including PDF Studio annotation data, JavaScript and thumbnails.",
+            font=font_body(),
+            text_color="#f59e0b",
+            wraplength=520,
+            justify="left",
+        ).pack(anchor="w", padx=18, pady=(0, 6))
 
         scroll = ctk.CTkScrollableFrame(self, fg_color=COLORS["panel"], corner_radius=8)
         scroll.pack(fill="both", expand=True, padx=18, pady=6)
 
         self._vars: Dict[str, ctk.BooleanVar] = {}
-        fields = list(METADATA_FIELDS) + [("xmp", "Embedded XMP XML")]
+        fields = list(METADATA_FIELDS) + [
+            ("xmp", "Embedded XMP XML"),
+            ("custom", "Custom Info keys"),
+            ("embedded_files", "Embedded files (incl. PDF Studio annotations)"),
+        ]
         for key, label in fields:
             val = meta.get(key, "")
             var = ctk.BooleanVar(value=bool(val))
