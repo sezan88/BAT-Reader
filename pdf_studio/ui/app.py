@@ -1349,7 +1349,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             logger.warning("Heartbeat tick error: %s", exc)
         finally:
             self.after(1000, self._tick_1s)
-        self.after(250, self._pomodoro_loop)
 
     def _set_sync_status(self, status: str) -> None:
         self._sync_status_text = status
