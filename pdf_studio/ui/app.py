@@ -2093,8 +2093,16 @@ class StegoScanDialog(_BaseModal):
     def __init__(self, parent: tk.Widget, file_path: str) -> None:
         super().__init__(parent, "Steganography Security Scan", 620, 480)
         ctk.CTkLabel(self, text="Steganography Detector", font=font_heading()).pack(
-            anchor="w", padx=18, pady=(14, 4)
+            anchor="w", padx=18, pady=(14, 2)
         )
+        ctk.CTkLabel(
+            self,
+            text="LSB check only detects payloads written by the 'stegano' library format; statistical check is heuristic. A Clean result is NOT proof of absence.",
+            font=font_body(),
+            text_color=COLORS["text_secondary"],
+            wraplength=580,
+            justify="left",
+        ).pack(anchor="w", padx=18, pady=(0, 4))
         self.status_lbl = ctk.CTkLabel(
             self, text="Scanning PDF streams and embedded images...", font=font_label()
         )

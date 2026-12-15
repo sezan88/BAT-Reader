@@ -490,13 +490,15 @@ class StegoReport:
     overall_status: str  # "Clean", "Suspicious", "Detected"
     images_scanned: int
     findings: List[StegoFinding] = field(default_factory=list)
+    images_failed: int = 0
+    images_skipped: int = 0
 
 
 def scan_pdf_steganography(
     file_path: str,
     progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> StegoReport:
-    """Sandboxed scanner for LSB steganography, suspicious image metadata, and post-EOF data."""
+    """LSB check only detects payloads written by the 'stegano' library format; statistical check is heuristic. A Clean result is NOT proof of absence."""
     from stegano import lsb  # Lazy load heavy/specialized module
 
     abs_path = os.path.abspath(file_path)
@@ -515,6 +517,30 @@ def scan_pdf_steganography(
     # 1. Check for unexpected data appended after final %%EOF marker
     with open(abs_path, "rb") as f:
         raw_bytes = f.read()
+
+    # 0. Header check
+    head = raw_bytes[:1024]
+    hdr_idx = head.find(b"%PDF-")
+    if hdr_idx == -1:
+        elevate("Suspicious")
+        findings.append(
+            StegoFinding(
+                category="Structure",
+                severity="Suspicious",
+                location="PDF Header",
+                description="Missing/misplaced %PDF- header",
+            )
+        )
+    elif hdr_idx > 0:
+        elevate("Suspicious")
+        findings.append(
+            StegoFinding(
+                category="Structure",
+                severity="Suspicious",
+                location=f"Offset {hdr_idx}",
+                description=f"Data before %PDF- header (possible polyglot) at offset {hdr_idx}",
+            )
+        )
 
     eof_idx = raw_bytes.rfind(b"%%EOF")
     if eof_idx == -1:
@@ -548,22 +574,38 @@ def scan_pdf_steganography(
     # 2. Scan embedded images
     doc = pymupdf.open(abs_path)
     seen_xrefs = set()
-    image_tasks: List[Tuple[int, int]] = []
+    image_tasks: List[Tuple[int, int, int, int]] = []
+    images_skipped = 0
+    images_failed = 0
     try:
         for pno in range(doc.page_count):
             for img_info in doc.get_page_images(pno, full=True):
                 xref = img_info[0]
+                iw = int(img_info[2] or 0) if len(img_info) > 2 else 0
+                ih = int(img_info[3] or 0) if len(img_info) > 3 else 0
                 if xref not in seen_xrefs:
                     seen_xrefs.add(xref)
-                    image_tasks.append((pno + 1, xref))
+                    image_tasks.append((pno + 1, xref, iw, ih))
 
         total_imgs = len(image_tasks)
-        for idx, (page_1, xref) in enumerate(image_tasks):
+        for idx, (page_1, xref, iw, ih) in enumerate(image_tasks):
             if progress_cb:
                 progress_cb(
                     0.15 + 0.85 * (idx / max(1, total_imgs)),
                     f"Scanning image {idx + 1} of {total_imgs} (Page {page_1})...",
                 )
+            if iw <= 0 or ih <= 0 or iw * ih > MAX_STEG_IMAGE_PIXELS:
+                images_skipped += 1
+                elevate("Suspicious")
+                findings.append(
+                    StegoFinding(
+                        category="Size Guard",
+                        severity="Suspicious",
+                        location=f"Page {page_1}, Image xref {xref}",
+                        description=f"Skipped image ({iw}x{ih}) before extraction for size guard.",
+                    )
+                )
+                continue
             try:
                 extracted = doc.extract_image(xref)
                 img_bytes = extracted.get("image", b"")
@@ -574,32 +616,43 @@ def scan_pdf_steganography(
                 with Image.open(io.BytesIO(img_bytes)) as pil_img:
                     w, h = pil_img.size
                     if w * h > MAX_STEG_IMAGE_PIXELS:
+                        images_skipped += 1
                         findings.append(
                             StegoFinding(
                                 category="Size Guard",
                                 severity="Suspicious",
                                 location=f"Page {page_1}, Image xref {xref}",
-                                description=f"Skipped oversized image ({w}x{h}) for sandbox safety.",
+                                description=f"Skipped oversized image ({w}x{h}) for safety.",
                             )
                         )
                         elevate("Suspicious")
                         continue
 
                     # 2a. Check unusual metadata keys
-                    suspicious_keys = [
-                        k
-                        for k in pil_img.info.keys()
-                        if str(k).lower() in ("comment", "description", "software", "usercomment", "xml:com.adobe.xmp")
-                        or len(str(pil_img.info[k])) > 256
-                    ]
-                    if suspicious_keys:
+                    _IGNORE_META = {
+                        "icc_profile", "dpi", "jfif", "jfif_version", "jfif_unit",
+                        "jfif_density", "gamma", "transparency", "aspect", "adobe",
+                        "adobe_transform", "progressive", "progression", "interlace", "srgb",
+                    }
+                    suspicious_meta: List[str] = []
+                    for k, v in pil_img.info.items():
+                        kl = str(k).lower()
+                        if kl in _IGNORE_META or isinstance(v, (bytes, bytearray)):
+                            if kl == "exif" and isinstance(v, (bytes, bytearray)) and b"UserComment" in v:
+                                suspicious_meta.append(f"{k}(len={len(v)})")
+                            continue
+                        if kl in ("comment", "xml:com.adobe.xmp", "description") and str(v).strip():
+                            suspicious_meta.append(f"{k}(len={len(str(v))})")
+                        elif isinstance(v, str) and len(v) > 512:
+                            suspicious_meta.append(f"{k}(len={len(v)})")
+                    if suspicious_meta:
                         elevate("Suspicious")
                         findings.append(
                             StegoFinding(
                                 category="Image Metadata",
                                 severity="Suspicious",
                                 location=f"Page {page_1}, Image xref {xref}",
-                                description=f"Unusual metadata entries in {ext.upper()} stream: {suspicious_keys}",
+                                description=f"Unusual metadata entries in {ext.upper()} stream: {suspicious_meta}",
                             )
                         )
 
@@ -623,8 +676,10 @@ def scan_pdf_steganography(
                                     description=f"Hidden LSB message revealed: {snippet!r}",
                                 )
                             )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # lsb.reveal raises IndexError/ValueError when no stegano terminator is present
+                        if "impossible" not in str(exc).lower():
+                            logger.debug("LSB reveal note on xref %s: %s", xref, exc)
 
                     # 2c. Statistical LSB anomaly check (for raw/PNG lossless images)
                     if arr_for_stats is not None:
@@ -650,9 +705,21 @@ def scan_pdf_steganography(
                                     )
                                 )
             except Exception as exc:
+                images_failed += 1
                 logger.warning("Stego scan error on xref %s: %s", xref, exc)
     finally:
         doc.close()
+
+    if images_failed > 0:
+        elevate("Suspicious")
+        findings.append(
+            StegoFinding(
+                category="Scan Coverage",
+                severity="Suspicious",
+                location="Embedded Images",
+                description=f"{images_failed} image(s) could not be analysed",
+            )
+        )
 
     if progress_cb:
         progress_cb(1.0, f"Scan complete: {overall}")
@@ -671,6 +738,8 @@ def scan_pdf_steganography(
         overall_status=overall,
         images_scanned=len(image_tasks),
         findings=findings,
+        images_failed=images_failed,
+        images_skipped=images_skipped,
     )
 
 
@@ -727,8 +796,10 @@ def strip_pdf_metadata(
                 if key == "xmp":
                     try:
                         doc.del_xml_metadata()
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        # lsb.reveal raises IndexError/ValueError when no stegano terminator is present
+                        if "impossible" not in str(exc).lower():
+                            logger.debug("LSB reveal note on xref %s: %s", xref, exc)
                 else:
                     cleaned[key] = ""
             doc.set_metadata(cleaned)
