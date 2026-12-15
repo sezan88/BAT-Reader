@@ -139,8 +139,9 @@ class SignatureInfo:
     cert_currently_valid: bool
     modified_after_signing: bool
     signature_valid: bool
-    status_label: str  # "VALID", "INVALID", "TAMPERED", "EXPIRED"
+    status_label: str  # "INTEGRITY_OK", "INVALID", "MODIFIED_AFTER_SIGNING", "MALFORMED"
     details: str
+    signer_trusted: bool = False
 
 
 _DIGEST_OID_MAP = {
@@ -171,9 +172,38 @@ def _x509_cn(name: x509.Name) -> str:
     return name.rfc4514_string()
 
 
+def _validate_byterange(
+    pdf_len: int, byte_range: list, contents: bytes, pdf_bytes: bytes
+) -> Tuple[bool, str, bool]:
+    """Validate PDF /ByteRange structure and /Contents hex gap."""
+    if not isinstance(byte_range, list) or len(byte_range) != 4:
+        return (False, "ByteRange must have exactly 4 integers.", False)
+    if not all(isinstance(x, int) and not isinstance(x, bool) for x in byte_range):
+        return (False, "ByteRange entries must be integers.", False)
+    o1, l1, o2, l2 = byte_range
+    if o1 != 0 or l1 <= 0 or o2 < o1 + l1 or l2 < 0 or o2 + l2 > pdf_len:
+        return (False, "ByteRange offsets/lengths are out of bounds or overlapping.", False)
+    gap = pdf_bytes[o1 + l1 : o2]
+    if not (gap.startswith(b"<") and gap.endswith(b">")):
+        return (False, "ByteRange gap is not a hex string (<...>).", False)
+    hex_body = b"".join(gap[1:-1].split())
+    if len(hex_body) % 2 != 0:
+        return (False, "ByteRange gap hex string has odd length.", False)
+    try:
+        gap_bytes = bytes.fromhex(hex_body.decode("ascii"))
+    except Exception:
+        return (False, "ByteRange gap contains non-hex characters.", False)
+    if gap_bytes.rstrip(b"\x00") != contents.rstrip(b"\x00"):
+        return (False, "ByteRange gap does not match /Contents.", False)
+    covers_whole_file = (o2 + l2) == pdf_len
+    return (True, "", covers_whole_file)
+
+
 def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
     """Scan PDF for /Sig digital signatures and verify using cryptography + CMS ASN.1."""
     abs_path = os.path.abspath(file_path)
+    if os.path.getsize(abs_path) > 512 * 1024 * 1024:
+        raise ValueError("file too large")
     with open(abs_path, "rb") as f:
         pdf_bytes = f.read()
 
@@ -182,31 +212,45 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
     results: List[SignatureInfo] = []
 
     sig_objects: List[Tuple[str, Any]] = []
+    seen_keys: set = set()
+
+    def _add_sig(name: str, val_obj: Any) -> None:
+        raw_ref = getattr(val_obj, "indirect_reference", None)
+        resolved = val_obj.get_object() if hasattr(val_obj, "get_object") else val_obj
+        if raw_ref is not None:
+            key = ("ref", getattr(raw_ref, "idnum", id(resolved)), getattr(raw_ref, "generation", 0))
+        else:
+            br = tuple(int(x) for x in resolved.get("/ByteRange", [])) if hasattr(resolved, "get") else ()
+            ch = hashlib.sha256(bytes(resolved.get("/Contents", b""))).hexdigest() if hasattr(resolved, "get") else ""
+            key = ("val", br, ch)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            sig_objects.append((name, resolved))
+
     for fname, fobj in fields.items():
         if getattr(fobj, "field_type", None) == "/Sig" or (
             isinstance(fobj, dict) and fobj.get("/FT") == "/Sig"
         ):
             val = fobj.get("/V") if isinstance(fobj, dict) else getattr(fobj, "value", None)
             if val:
-                sig_objects.append((fname, val))
+                _add_sig(fname, val)
 
-    # Also scan annotations for /Sig widget if get_fields missed any
-    if not sig_objects:
-        for page in reader.pages:
-            for annot in page.get("/Annots") or []:
-                obj = annot.get_object()
-                if obj.get("/FT") == "/Sig" and obj.get("/V"):
-                    sig_objects.append((str(obj.get("/T", "Signature")), obj.get("/V").get_object()))
+    for page in reader.pages:
+        for annot in page.get("/Annots") or []:
+            obj = annot.get_object()
+            if obj.get("/FT") == "/Sig" and obj.get("/V"):
+                _add_sig(str(obj.get("/T", "Signature")), obj.get("/V"))
 
     for fname, sig_val in sig_objects:
         try:
-            if hasattr(sig_val, "get_object"):
-                sig_val = sig_val.get_object()
             contents = bytes(sig_val.get("/Contents", b""))
             byte_range = [int(x) for x in sig_val.get("/ByteRange", [])]
             pdf_date = _parse_pdf_date(str(sig_val.get("/M", "")))
 
-            if len(byte_range) != 4 or not contents:
+            ok_br, br_reason, covers_whole = _validate_byterange(
+                len(pdf_bytes), byte_range, contents, pdf_bytes
+            )
+            if not ok_br or not contents:
                 results.append(
                     SignatureInfo(
                         field_name=fname,
@@ -218,26 +262,20 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
                         cert_currently_valid=False,
                         modified_after_signing=True,
                         signature_valid=False,
-                        status_label="INVALID",
-                        details="Malformed /ByteRange or empty /Contents.",
+                        status_label="MALFORMED",
+                        details=br_reason or "Empty /Contents.",
+                        signer_trusted=False,
                     )
                 )
                 continue
 
             o1, l1, o2, l2 = byte_range
             signed_data_bytes = pdf_bytes[o1 : o1 + l1] + pdf_bytes[o2 : o2 + l2]
-            # Check trailing bytes beyond ByteRange (allow only trivial whitespace)
-            trailing = pdf_bytes[o2 + l2 :]
-            modified_after = (o1 != 0) or (len(trailing.strip()) > 0)
+            modified_after = not covers_whole
 
-            # Parse DER CMS ContentInfo -> SignedData
-            der_clean = contents.rstrip(b"\x00")
-            try:
-                certs = pkcs7.load_der_pkcs7_certificates(der_clean)
-            except Exception:
-                certs = pkcs7.load_der_pkcs7_certificates(contents)
-
-            content_info, _ = der_decoder.decode(der_clean, asn1Spec=rfc5652.ContentInfo())
+            # Parse DER CMS ContentInfo -> SignedData without stripping trailing zeros
+            certs = pkcs7.load_der_pkcs7_certificates(contents)
+            content_info, _ = der_decoder.decode(contents, asn1Spec=rfc5652.ContentInfo())
             signed_data, _ = der_decoder.decode(
                 bytes(content_info["content"]), asn1Spec=rfc5652.SignedData()
             )
@@ -247,7 +285,25 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
 
             signer_info = signer_infos[0]
             digest_oid = str(signer_info["digestAlgorithm"]["algorithm"])
-            hash_name, hash_alg = _DIGEST_OID_MAP.get(digest_oid, ("sha256", hashes.SHA256()))
+            if digest_oid not in _DIGEST_OID_MAP:
+                results.append(
+                    SignatureInfo(
+                        field_name=fname,
+                        signer_name=_x509_cn(certs[0].subject),
+                        issuer_name=_x509_cn(certs[0].issuer),
+                        sign_date=pdf_date,
+                        cert_valid_from=certs[0].not_valid_before_utc.strftime("%Y-%m-%d"),
+                        cert_valid_to=certs[0].not_valid_after_utc.strftime("%Y-%m-%d"),
+                        cert_currently_valid=False,
+                        modified_after_signing=modified_after,
+                        signature_valid=False,
+                        status_label="INVALID",
+                        details=f"Unsupported or unknown digest OID: {digest_oid}.",
+                        signer_trusted=False,
+                    )
+                )
+                continue
+            hash_name, hash_alg = _DIGEST_OID_MAP[digest_oid]
 
             computed_digest = hashlib.new(hash_name, signed_data_bytes).digest()
             sig_bytes = bytes(signer_info["signature"])
@@ -303,18 +359,27 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
             )
 
             sig_ok = (verified_cert is not None) and digest_matches and (not modified_after)
-            if modified_after:
-                status = "TAMPERED"
-                detail = "Document bytes were modified after signing."
-            elif verified_cert is None or not digest_matches:
+            weak_note = "WEAK: SHA-1. " if digest_oid == "1.3.14.3.2.26" else ""
+            expiry_note = (
+                ""
+                if cert_valid_now
+                else " Certificate is outside its validity window (not checked against signing time)."
+            )
+            if verified_cert is None or not digest_matches:
                 status = "INVALID"
-                detail = "Cryptographic digest or signature verification failed."
-            elif not cert_valid_now:
-                status = "EXPIRED"
-                detail = "Signature mathematics valid, but signer certificate is expired/not yet valid."
+                detail = f"{weak_note}Cryptographic digest or signature verification failed.{expiry_note}"
+            elif modified_after:
+                status = "MODIFIED_AFTER_SIGNING"
+                detail = (
+                    f"{weak_note}Bytes were appended after this signature (incremental update). "
+                    f"Content after the signed range is NOT covered.{expiry_note}"
+                )
             else:
-                status = "VALID"
-                detail = f"Cryptographic signature ({hash_name.upper()}) and ByteRange verified intact."
+                status = "INTEGRITY_OK"
+                detail = (
+                    f"{weak_note}Cryptographic signature ({hash_name.upper()}) and ByteRange verified intact. "
+                    f"Signer identity NOT verified (no trust-chain validation).{expiry_note}"
+                )
 
             results.append(
                 SignatureInfo(
@@ -329,6 +394,7 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
                     signature_valid=sig_ok,
                     status_label=status,
                     details=detail,
+                    signer_trusted=False,
                 )
             )
         except Exception as exc:

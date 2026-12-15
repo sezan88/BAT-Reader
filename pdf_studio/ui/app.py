@@ -2015,8 +2015,14 @@ class SignatureVerifyDialog(_BaseModal):
     def __init__(self, parent: tk.Widget, file_path: str) -> None:
         super().__init__(parent, "Digital Signature Verification", 600, 440)
         ctk.CTkLabel(self, text="Digital Signature Verification", font=font_heading()).pack(
-            anchor="w", padx=18, pady=(14, 6)
+            anchor="w", padx=18, pady=(14, 2)
         )
+        ctk.CTkLabel(
+            self,
+            text="Checks document integrity only. Signer identity is not verified.",
+            font=font_body(),
+            text_color=COLORS["text_secondary"],
+        ).pack(anchor="w", padx=18, pady=(0, 6))
         self.scroll = ctk.CTkScrollableFrame(self, fg_color=COLORS["panel"], corner_radius=8)
         self.scroll.pack(fill="both", expand=True, padx=18, pady=8)
         self.loading = ctk.CTkLabel(self.scroll, text="Verifying signatures...", font=font_label())
@@ -2044,7 +2050,12 @@ class SignatureVerifyDialog(_BaseModal):
             return
 
         for s in sigs:
-            badge_col = COLORS["success"] if s.signature_valid else COLORS["danger"]
+            if s.status_label == "INTEGRITY_OK":
+                badge_col = COLORS["success"]
+            elif s.status_label == "MODIFIED_AFTER_SIGNING":
+                badge_col = "#f59e0b"
+            else:
+                badge_col = COLORS["danger"]
             card = ctk.CTkFrame(
                 self.scroll, fg_color=COLORS["surface"], border_width=1, border_color=badge_col, corner_radius=8
             )
@@ -2068,7 +2079,7 @@ class SignatureVerifyDialog(_BaseModal):
                 f"Signed Date: {s.sign_date}\n"
                 f"Certificate Validity: {s.cert_valid_from} to {s.cert_valid_to} "
                 f"({'Valid' if s.cert_currently_valid else 'Expired/Invalid'})\n"
-                f"Modified After Signing: {'YES (Tampered)' if s.modified_after_signing else 'No'}\n"
+                f"Modified After Signing: {'Yes (bytes appended after signature)' if s.modified_after_signing else 'No'}\n"
                 f"Details: {s.details}"
             )
             ctk.CTkLabel(
