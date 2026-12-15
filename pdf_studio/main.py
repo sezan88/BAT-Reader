@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import argparse
 import logging
 import os
 import sys
+import threading
+import time
 import tkinter as tk
 from logging.handlers import RotatingFileHandler
 from tkinter import messagebox
@@ -15,13 +18,29 @@ if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
 
+class _LogSanitizeFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            msg = record.getMessage()
+            sanitized = msg.replace("\r", "\\r").replace("\n", "\\n")
+            record.msg = sanitized
+            record.args = ()
+        except Exception:
+            pass
+        return True
+
+
 def _configure_logging() -> logging.Logger:
-    log_path = os.path.join(os.path.expanduser("~"), ".pdf_studio", "pdf_studio.log")
+    log_dir = os.path.join(os.path.expanduser("~"), ".pdf_studio")
+    log_path = os.path.join(log_dir, "pdf_studio.log")
     try:
-        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        os.makedirs(log_dir, exist_ok=True)
+        try:
+            os.chmod(log_dir, 0o700)
+        except Exception:
+            pass
     except Exception:
         pass
-    local_log = os.path.join(BASE_DIR, "pdf_studio.log")
 
     root_logger = logging.getLogger("pdf_studio")
     root_logger.setLevel(logging.INFO)
@@ -29,20 +48,22 @@ def _configure_logging() -> logging.Logger:
         return root_logger
 
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    flt = _LogSanitizeFilter()
 
-    for target in (log_path, local_log):
-        try:
-            handler = RotatingFileHandler(
-                target, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
-            )
-            handler.setFormatter(fmt)
-            root_logger.addHandler(handler)
-        except Exception:
-            continue
+    try:
+        handler = RotatingFileHandler(
+            log_path, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
+        )
+        handler.setFormatter(fmt)
+        handler.addFilter(flt)
+        root_logger.addHandler(handler)
+    except Exception:
+        pass
 
     if not root_logger.handlers:
         sh = logging.StreamHandler(sys.stderr)
         sh.setFormatter(fmt)
+        sh.addFilter(flt)
         root_logger.addHandler(sh)
 
     return root_logger
@@ -82,6 +103,13 @@ def _show_error_dialog(title: str, msg: str, app=None) -> None:
 
 def _friendly_error_message(exc_value: BaseException) -> str:
     """Return a user-friendly error message without exposing internal paths."""
+    try:
+        from core.pdf_engine import PDFStudioError
+
+        if isinstance(exc_value, PDFStudioError):
+            return str(exc_value)
+    except Exception:
+        pass
     msg = str(exc_value).strip()
     if isinstance(exc_value, PermissionError):
         return "Permission denied while accessing a file. Close any program using it and try again."
@@ -96,9 +124,15 @@ def _friendly_error_message(exc_value: BaseException) -> str:
 
 def main() -> None:
     logger = _configure_logging()
-    logger.info("Starting PDF Studio...")
+    logger.info("Starting BATREADER...")
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("file", nargs="?")
+    cli_args, _ = parser.parse_known_args()
 
     app = None
+    _cb_last_seen: dict = {}
+    _cb_timestamps: list = []
 
     def handle_exception(exc_type, exc_value, exc_tb) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
@@ -107,7 +141,24 @@ def main() -> None:
         logger.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
         _show_error_dialog("Unexpected Error", _friendly_error_message(exc_value), app=app)
 
+    def handle_thread_exception(args) -> None:
+        if issubclass(args.exc_type, SystemExit):
+            return
+        logger.critical(
+            "Unhandled thread exception in %s",
+            getattr(args.thread, "name", "worker"),
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+        msg = _friendly_error_message(args.exc_value)
+        if app is not None:
+            try:
+                app.after(0, lambda m=msg: _show_error_dialog("Unexpected Error", m, app=app))
+                return
+            except Exception:
+                pass
+
     sys.excepthook = handle_exception
+    threading.excepthook = handle_thread_exception
 
     try:
         from ui.app import PDFStudioApp
@@ -116,21 +167,26 @@ def main() -> None:
 
         def tk_callback_exception(exc_type, exc_value, exc_tb) -> None:
             logger.error("Tkinter callback error", exc_info=(exc_type, exc_value, exc_tb))
-            try:
-                messagebox.showerror("Operation Error", _friendly_error_message(exc_value))
-            except Exception:
-                pass
+            now = time.monotonic()
+            sig = (exc_type.__name__, str(exc_value))
+            if now - _cb_last_seen.get(sig, 0.0) < 5.0:
+                return
+            _cb_timestamps[:] = [t for t in _cb_timestamps if now - t < 30.0]
+            if len(_cb_timestamps) >= 3:
+                return
+            _cb_last_seen[sig] = now
+            _cb_timestamps.append(now)
+            _show_error_dialog("Operation Error", _friendly_error_message(exc_value), app=app)
 
         app.report_callback_exception = tk_callback_exception  # type: ignore[method-assign]
 
-        if len(sys.argv) > 1:
-            cli_path = os.path.abspath(sys.argv[1])
+        if cli_args.file:
+            cli_path = os.path.abspath(cli_args.file)
             if os.path.isfile(cli_path):
-                app.after(120, lambda p=cli_path: app.open_pdf_file(p))
+                app.after_idle(lambda p=cli_path: app.open_pdf_file(p))
             else:
-                app.after(
-                    120,
-                    lambda p=sys.argv[1]: messagebox.showwarning(
+                app.after_idle(
+                    lambda p=cli_args.file: messagebox.showwarning(
                         "File Not Found",
                         f"Could not open the specified file:\n{os.path.basename(p)}",
                     ),
@@ -150,7 +206,7 @@ def main() -> None:
                 app.destroy()
             except Exception:
                 pass
-        logger.info("Shutting down PDF Studio.")
+        logger.info("Shutting down BATREADER.")
         logging.shutdown()
 
 
