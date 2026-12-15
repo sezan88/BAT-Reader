@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import logging
+import os
 import time
 import tkinter as tk
 from collections import OrderedDict
@@ -33,7 +34,7 @@ logger = logging.getLogger("pdf_studio.reader_panel")
 PAGE_GAP = 18
 PAGE_PAD = 24
 MAX_TK_PHOTO_CACHE = 8
-PROFILE_ZOOM = True
+PROFILE_ZOOM = os.environ.get("BATREADER_PROFILE_ZOOM") == "1"
 
 
 class ReaderPanel(ctk.CTkFrame):

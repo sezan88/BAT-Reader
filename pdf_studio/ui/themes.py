@@ -14,6 +14,7 @@ from typing import Dict, Optional, Tuple
 import customtkinter as ctk
 
 logger = logging.getLogger("pdf_studio.themes")
+DEFAULT_ZOOM = 1.0
 _CURSOR_SPEC_CACHE: Dict[str, Optional[str]] = {}
 _BAD_CURSORS: set[str] = set()
 
