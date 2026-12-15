@@ -586,13 +586,25 @@ class PDFDocumentWrapper:
                     finally:
                         verify_doc.close()
 
+                    live_bytes: Optional[bytes] = None
                     if target == self.file_path:
+                        live_bytes = self._doc.tobytes()
                         self._doc.close()
+                    replaced = False
                     try:
                         os.replace(tmp_path, target)
+                        replaced = True
+                        if os.path.exists(target):
+                            try:
+                                shutil.copymode(target, target)
+                            except Exception:
+                                pass
                     finally:
                         if target == self.file_path and self._doc.is_closed:
-                            self._doc = pymupdf.open(target)
+                            if replaced:
+                                self._doc = pymupdf.open(target)
+                            else:
+                                self._doc = pymupdf.open("pdf", live_bytes)
                             self._strip_studio_from_live_doc()
 
                     if target != self.file_path:
