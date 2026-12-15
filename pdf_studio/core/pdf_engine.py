@@ -40,6 +40,10 @@ class PDFStudioError(Exception):
     """User-friendly error raised on PDF I/O or corruption issues."""
 
 
+class DocumentClosedError(PDFStudioError):
+    """Raised when accessing a closed PDFDocumentWrapper."""
+
+
 def compute_file_hash(file_path: str) -> str:
     """Compute SHA-256 hash of a file in chunks."""
     h = hashlib.sha256()
@@ -200,9 +204,14 @@ class PDFDocumentWrapper:
 
         self.push_undo_state(initial=True)
 
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed or self._doc is None or self._doc.is_closed
+
     def _ensure_open(self) -> None:
         if self._closed or self._doc is None or self._doc.is_closed:
-            raise PDFStudioError("Document is closed.")
+            raise DocumentClosedError("Document is closed.")
 
     @property
     def page_count(self) -> int:

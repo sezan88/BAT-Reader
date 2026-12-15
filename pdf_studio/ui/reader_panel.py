@@ -24,7 +24,7 @@ from core.annotations import (
     hex_to_rgba_int,
     smooth_bezier_points,
 )
-from core.pdf_engine import PDFDocumentWrapper
+from core.pdf_engine import DocumentClosedError, PDFDocumentWrapper
 from ui.themes import COLORS, font_body, font_label, resolve_tool_cursor
 from ui.toolbar import ToolState
 
@@ -588,7 +588,7 @@ class ReaderPanel(ctk.CTkFrame):
 
             def worker(p=pno, k=key) -> None:
                 try:
-                    if gen != self._render_gen or doc._doc.is_closed:
+                    if gen != self._render_gen or doc.is_closed:
                         self._pending_renders.discard(k)
                         return
                     t_r0 = time.perf_counter()
@@ -600,7 +600,7 @@ class ReaderPanel(ctk.CTkFrame):
                             self.after(0, lambda: self._on_page_rendered(p, k, img, words, gen))
                         except RuntimeError:
                             pass
-                    if words is None and gen == self._render_gen and not doc._doc.is_closed:
+                    if words is None and gen == self._render_gen and not doc.is_closed:
                         t_w0 = time.perf_counter()
                         computed_words = doc.get_word_boxes(p)
                         t_w_ms = (time.perf_counter() - t_w0) * 1000.0
@@ -619,10 +619,13 @@ class ReaderPanel(ctk.CTkFrame):
                                 pass
                     elif PROFILE_ZOOM:
                         logger.info("PROFILE_ZOOM: p.%s render_page=%.1fms get_word_boxes=cached", p + 1, t_r_ms)
+                except DocumentClosedError:
+                    self._pending_renders.discard(k)
+                    return
                 except Exception as exc:
                     self._pending_renders.discard(k)
                     msg = str(exc)
-                    if "main loop" not in msg and "document closed" not in msg:
+                    if "main loop" not in msg:
                         logger.exception("Page render failed for p.%s: %s", p + 1, exc)
 
             self._render_executor.submit(worker)
