@@ -69,6 +69,8 @@ class ThumbnailPanel(ctk.CTkFrame):
         self._anim_job: Optional[str] = None
         self._anim_x: float = 0.0
         self._pending_thumbs: List[Tuple[int, object, int]] = []
+        self._reinsert_before: Optional[tk.Widget] = None
+        self._pack_opts: Dict[str, object] = {"side": "left", "fill": "y"}
 
         self._inner = ctk.CTkFrame(
             self,
@@ -150,6 +152,27 @@ class ThumbnailPanel(ctk.CTkFrame):
             if gen == self._load_generation:
                 self._set_thumb_image(pno, pil_img, gen)
 
+    def _slide_px(self) -> int:
+        self.update_idletasks()
+        return max(
+            1,
+            self._inner.winfo_width(),
+            self.winfo_width(),
+            round(self._apply_widget_scaling(self.TARGET_WIDTH)),
+        )
+
+    def _forget_slot(self) -> None:
+        if self.winfo_manager() == "pack":
+            sibs = self.master.pack_slaves()
+            idx = sibs.index(self) if self in sibs else -1
+            self._reinsert_before = sibs[idx + 1] if 0 <= idx < len(sibs) - 1 else None
+            self._pack_opts = {
+                k: v for k, v in self.pack_info().items() if k in ("side", "fill", "expand", "padx", "pady")
+            }
+            self.pack_forget()
+            self.update_idletasks()
+        self._on_slot_resized()
+
     def set_open(self, should_open: bool, animate: bool = True) -> None:
         if should_open == self._is_open and self._anim_job is None and not self._animating:
             return
@@ -162,20 +185,39 @@ class ThumbnailPanel(ctk.CTkFrame):
             self._animating = False
 
         self._is_open = should_open
-        target_x = 0.0 if should_open else float(-self.TARGET_WIDTH)
+        slide = self._slide_px()
+        target_x = 0.0 if should_open else float(-slide)
 
         if not animate:
-            self.configure(width=self.TARGET_WIDTH if should_open else 0)
             if should_open:
+                if not self.winfo_manager():
+                    before = self._reinsert_before
+                    kw = dict(self._pack_opts)
+                    if before is not None and before.winfo_manager() == "pack":
+                        kw["before"] = before
+                    self.pack(**kw)
+                self.configure(width=self.TARGET_WIDTH)
                 self.pack_propagate(False)
-            self._anim_x = target_x
-            self._inner.place_configure(x=round(target_x))
-            self.update_idletasks()
-            self._on_slot_resized()
+                self._anim_x = target_x
+                self._inner.place_configure(x=round(target_x))
+                self.update_idletasks()
+                self._on_slot_resized()
+            else:
+                self._anim_x = target_x
+                self._inner.place_configure(x=round(target_x))
+                self._forget_slot()
             self._flush_pending_thumbs()
             return
 
         if should_open:
+            if not self.winfo_manager():
+                before = self._reinsert_before
+                kw = dict(self._pack_opts)
+                if before is not None and before.winfo_manager() == "pack":
+                    kw["before"] = before
+                self.pack(**kw)
+                self._anim_x = float(-slide)
+                self._inner.place_configure(x=-slide)
             self.configure(width=self.TARGET_WIDTH)
             self.pack_propagate(False)
             self.update_idletasks()
@@ -218,9 +260,7 @@ class ThumbnailPanel(ctk.CTkFrame):
                     frames_drawn += 1
                 self._animating = False
                 if not should_open:
-                    self.configure(width=0)
-                    self.update_idletasks()
-                    self._on_slot_resized()
+                    self._forget_slot()
                 self._flush_pending_thumbs()
                 if debug:
                     total_ms = (now - t0) * 1000.0

@@ -176,6 +176,8 @@ class Toolbar(ctk.CTkFrame):
             # Image tool triggers insert dialog immediately and selects pointer
             self.cb["insert_image"]()
             return
+        if tool_key == self.tool_state.active_tool and not self._tts_visible:
+            return
         self.tool_state.active_tool = tool_key
         self._tts_visible = False
         self._update_tool_highlights()

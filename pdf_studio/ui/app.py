@@ -110,6 +110,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             "Connected" if self.cloud_sync.is_connected() else "Not Connected"
         )
         self._autosave_counter_sec: int = 0
+        self._settings_cache: dict = self.storage.get_settings()
         self._recent_thumbs: List[ImageTk.PhotoImage] = []
         self._closing: bool = False
 
@@ -122,6 +123,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._refresh_toolbar_state()
         self._refresh_status_bar()
         self.after(1000, self._tick_1s)
+        self.after(250, self._pomodoro_loop)
         self.cloud_sync.flush_offline_queue_async(
             on_status=lambda s: self.after(0, lambda: self._set_sync_status(s))
         )
@@ -300,8 +302,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.pomodoro_chip_btn = ctk.CTkButton(
             self.status_bar,
-            text="🍅 25:00",
-            width=84,
+            text="🍅 50:00",
+            width=112,
             height=22,
             fg_color=COLORS["surface"],
             hover_color=COLORS["accent"],
@@ -1007,6 +1009,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.set_status_message(f"Reading mode: {next_mode.capitalize()}")
 
     def toggle_thumbnails(self) -> None:
+        if self._focus_mode:
+            return
         self.thumb_panel.set_open(not self.thumb_panel.is_open, animate=True)
 
     def toggle_right_sidebar(self) -> None:
@@ -1105,7 +1109,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.tab_bar.pack(fill="x", before=self.body_frame)
                 self.toolbar.pack(fill="x", before=self.body_frame)
                 self.status_bar.pack(fill="x", side="bottom")
-                self.thumb_panel.pack(side="left", fill="y", before=self.center_stack)
+                if self.thumb_panel.is_open:
+                    self.thumb_panel.pack(side="left", fill="y", before=self.center_stack)
                 self.right_sidebar.pack(side="right", fill="y", after=self.center_stack)
                 try:
                     geom = getattr(self, "_pre_focus_geometry", None)
@@ -1303,16 +1308,30 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._pomodoro_popup.place(relx=1.0, rely=1.0, x=-12, y=-36, anchor="se")
         self._pomodoro_popup.lift()
 
+    def _pomodoro_loop(self) -> None:
+        try:
+            finished = self.pomodoro.tick()
+            if finished:
+                p = self.pomodoro
+                if finished == "work":
+                    msg = "🍅 Focus session complete - break started."
+                elif p.plan_done:
+                    msg = f"🍅 All {p.target_cycles} cycle(s) complete. Well done!"
+                else:
+                    msg = f"🍅 Break over - cycle {p.current_cycle}/{p.target_cycles} focus started."
+                self.set_status_message(msg)
+        except Exception as exc:
+            logger.warning("Pomodoro tick error: %s", exc)
+        finally:
+            if not self._closing:
+                self.after(250, self._pomodoro_loop)
+
     def _tick_1s(self) -> None:
         try:
             self.tracker.tick()
-            finished = self.pomodoro.tick()
-            if finished:
-                label = "Focus session" if finished == "work" else "Break"
-                self.set_status_message(f"🍅 Pomodoro {label} completed!")
 
             # Auto-save check
-            settings = self.storage.get_settings()
+            settings = self._settings_cache
             if settings.get("auto_save_enabled", True):
                 interval_sec = max(60, int(settings.get("auto_save_interval_min", 5)) * 60)
                 self._autosave_counter_sec += 1
@@ -1328,6 +1347,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             logger.warning("Heartbeat tick error: %s", exc)
         finally:
             self.after(1000, self._tick_1s)
+        self.after(250, self._pomodoro_loop)
 
     def _set_sync_status(self, status: str) -> None:
         self._sync_status_text = status
@@ -1370,8 +1390,10 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.read_time_lbl.configure(text="⏱ 00m 00s")
 
         self.sync_lbl.configure(text=f"☁ {self._sync_status_text}")
-        icon = "▶" if self.pomodoro.running else "🍅"
-        self.pomodoro_chip_btn.configure(text=f"{icon} {self.pomodoro.formatted_time}")
+        pc = self.pomodoro
+        icon = "▶" if pc.running else "🍅"
+        cyc = f" · {pc.current_cycle}/{pc.target_cycles}" if pc.target_cycles > 1 else ""
+        self.pomodoro_chip_btn.configure(text=f"{icon} {pc.formatted_time}{cyc}")
 
     # ------------------------------------------------------------------
     # Modal Dialog Launchers
@@ -1432,7 +1454,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         )
 
     def _on_settings_applied(self) -> None:
-        settings = self.storage.get_settings()
+        self._settings_cache = self.storage.get_settings()
+        settings = self._settings_cache
         self.reading_mode = str(settings.get("reading_mode", "dark"))
         self.toolbar.update_mode_label(self.reading_mode)
         self.split_view.set_reading_mode_all(self.reading_mode)
@@ -2248,8 +2271,8 @@ class SettingsDialog(_BaseModal):
         ctk.CTkLabel(scroll, text="Pomodoro Timer (minutes)", font=font_heading()).pack(
             anchor="w", padx=12, pady=(14, 6)
         )
-        self.pomo_work = self._row_entry(scroll, "Work Interval", str(s.get("pomodoro_work_min", 25)))
-        self.pomo_short = self._row_entry(scroll, "Short Break", str(s.get("pomodoro_short_min", 5)))
+        self.pomo_work = self._row_entry(scroll, "Work Interval", str(s.get("pomodoro_work_min", 50)))
+        self.pomo_short = self._row_entry(scroll, "Short Break", str(s.get("pomodoro_short_min", 10)))
         self.pomo_long = self._row_entry(scroll, "Long Break", str(s.get("pomodoro_long_min", 15)))
 
         # Auto-save

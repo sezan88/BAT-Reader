@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import tkinter as tk
 import tkinter.font as tkfont
@@ -13,6 +14,8 @@ from typing import Dict, Optional, Tuple
 import customtkinter as ctk
 
 logger = logging.getLogger("pdf_studio.themes")
+_CURSOR_SPEC_CACHE: Dict[str, Optional[str]] = {}
+_BAD_CURSORS: set[str] = set()
 
 COLORS: Dict[str, str] = {
     "bg": "#1a1a2e",
@@ -68,32 +71,27 @@ def font_heading(bold: bool = True) -> Tuple[str, int, str] | Tuple[str, int]:
 
 def _get_spaceless_cursor_path(cur_filename: str) -> Optional[str]:
     """Return a Tcl-safe cursor spec '@path' with no spaces, copying to temp if needed."""
-    global _CURSOR_DIR_CACHE
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    src = os.path.join(base_dir, "assets", "icons", cur_filename)
-    if not os.path.isfile(src):
+    if sys.platform != "win32":
         return None
-
-    rel = os.path.relpath(src).replace("\\", "/")
-    if " " not in rel and not rel.startswith(".."):
-        return f"@{rel}"
-
-    if _CURSOR_DIR_CACHE is None:
-        tmp_dir = os.path.join(tempfile.gettempdir(), "pdf_studio_cursors")
-        os.makedirs(tmp_dir, exist_ok=True)
-        _CURSOR_DIR_CACHE = tmp_dir
-
-    dst = os.path.join(_CURSOR_DIR_CACHE, cur_filename)
-    if not os.path.exists(dst):
-        try:
-            shutil.copy2(src, dst)
-        except Exception:
+    try:
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        src = os.path.join(base_dir, "assets", "icons", cur_filename)
+        if not os.path.isfile(src):
             return None
 
-    dst_posix = dst.replace("\\", "/")
-    if " " not in dst_posix:
-        return f"@{dst_posix}"
-    return None
+        tmp_dir = os.path.join(tempfile.gettempdir(), "pdf_studio_cursors")
+        os.makedirs(tmp_dir, exist_ok=True)
+        dst = os.path.join(tmp_dir, cur_filename)
+        if not os.path.exists(dst) or os.path.getmtime(src) > os.path.getmtime(dst):
+            shutil.copy2(src, dst)
+
+        dst_posix = os.path.abspath(dst).replace("\\", "/")
+        if " " not in dst_posix:
+            return f"@{dst_posix}"
+        return None
+    except Exception as exc:
+        logger.info("Custom cursor %s unavailable: %s", cur_filename, exc)
+        return None
 
 
 def resolve_tool_cursor(tool_name: str, canvas: Optional[tk.Canvas] = None) -> str:
@@ -116,15 +114,18 @@ def resolve_tool_cursor(tool_name: str, canvas: Optional[tk.Canvas] = None) -> s
         "eraser": "eraser.cur",
     }
 
-    if tool_name in cur_file_map:
-        spec = _get_spaceless_cursor_path(cur_file_map[tool_name])
+    if tool_name in cur_file_map and tool_name not in _BAD_CURSORS:
+        if tool_name not in _CURSOR_SPEC_CACHE:
+            _CURSOR_SPEC_CACHE[tool_name] = _get_spaceless_cursor_path(cur_file_map[tool_name])
+        spec = _CURSOR_SPEC_CACHE[tool_name]
         if spec:
             if canvas is not None:
                 try:
                     canvas.configure(cursor=spec)
                     return spec
-                except Exception:
-                    pass
+                except tk.TclError as exc:
+                    _BAD_CURSORS.add(tool_name)
+                    logger.info("Custom cursor '%s' rejected by Tk (%s); using fallback.", tool_name, exc)
             else:
                 return spec
 

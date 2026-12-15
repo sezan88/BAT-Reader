@@ -405,10 +405,17 @@ class ReaderPanel(ctk.CTkFrame):
         if self.tool_state.active_tool != "eraser":
             self.canvas.delete("eraser_ring")
         spec = resolve_tool_cursor(self.tool_state.active_tool, self.canvas)
+        if spec == getattr(self, "_last_cursor", ""):
+            return
         try:
             self.canvas.configure(cursor=spec)
+            self._last_cursor = spec
         except Exception:
-            self.canvas.configure(cursor="arrow")
+            try:
+                self.canvas.configure(cursor="arrow")
+            except Exception:
+                pass
+            self._last_cursor = "arrow"
 
     def request_render(self) -> None:
         """Refresh layout & visible pages (used after structural edits, undo/redo, or resize)."""
