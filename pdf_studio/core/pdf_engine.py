@@ -162,6 +162,7 @@ class PDFDocumentWrapper:
         self._cache: OrderedDict[Tuple[int, float, str], Image.Image] = OrderedDict()
         self._page_size_cache: Dict[int, Tuple[float, float]] = {}
         self._displaylist_cache: OrderedDict[int, Any] = OrderedDict()
+        self._generation: int = 0
         self._undo_stack: List[Dict[str, Any]] = []
         self._redo_stack: List[Dict[str, Any]] = []
         self._page_ops_modified: bool = False
@@ -218,9 +219,7 @@ class PDFDocumentWrapper:
             if self._closed:
                 return
             self._closed = True
-            self._cache.clear()
-            self._page_size_cache.clear()
-            self._displaylist_cache.clear()
+            self._clear_caches()
             if self._doc is not None:
                 try:
                     if not self._doc.is_closed:
@@ -228,11 +227,15 @@ class PDFDocumentWrapper:
                 except Exception:
                     pass
 
+    def _clear_caches(self) -> None:
+        self._cache.clear()
+        self._page_size_cache.clear()
+        self._displaylist_cache.clear()
+        self._generation += 1
+
     def invalidate_cache(self) -> None:
         with self._lock:
-            self._cache.clear()
-            self._page_size_cache.clear()
-            self._displaylist_cache.clear()
+            self._clear_caches()
 
     def invalidate_page_cache(self, page_num: int) -> None:
         with self._lock:
@@ -339,9 +342,7 @@ class PDFDocumentWrapper:
             new_doc = pymupdf.open("pdf", pdf_bytes)
             self._doc.close()
             self._doc = new_doc
-            self._cache.clear()
-            self._page_size_cache.clear()
-            self._displaylist_cache.clear()
+            self._clear_caches()
         self.annotations.restore(state["annots"])
         self._page_ops_modified = bool(state.get("page_ops_modified", False))
 
@@ -391,6 +392,7 @@ class PDFDocumentWrapper:
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
+            gen = self._generation
 
             mat = pymupdf.Matrix(eff_zoom, eff_zoom)
             dl = self._displaylist_cache.get(page_num)
@@ -427,10 +429,11 @@ class PDFDocumentWrapper:
         processed = apply_reading_mode(img, reading_mode, photo_boxes_px=photo_boxes_px)
 
         with self._lock:
-            self._cache[key] = processed
-            self._cache.move_to_end(key)
-            while len(self._cache) > MAX_PAGE_CACHE:
-                self._cache.popitem(last=False)
+            if gen == self._generation:
+                self._cache[key] = processed
+                self._cache.move_to_end(key)
+                while len(self._cache) > MAX_PAGE_CACHE:
+                    self._cache.popitem(last=False)
             return processed
 
     def render_thumbnail(self, page_num: int, max_width: int = 136) -> Image.Image:
@@ -511,9 +514,7 @@ class PDFDocumentWrapper:
                 self._doc.delete_page(idx)
             self.annotations.on_pages_deleted(set(unique))
             self._page_ops_modified = True
-            self._cache.clear()
-            self._page_size_cache.clear()
-            self._displaylist_cache.clear()
+            self._clear_caches()
             self.push_undo_state(include_pdf_bytes=True)
 
     def reorder_pages(self, new_order: List[int]) -> None:
@@ -529,9 +530,7 @@ class PDFDocumentWrapper:
             self._doc.select(new_order)
             self.annotations.on_pages_reordered(new_order)
             self._page_ops_modified = True
-            self._cache.clear()
-            self._page_size_cache.clear()
-            self._displaylist_cache.clear()
+            self._clear_caches()
             self.push_undo_state(include_pdf_bytes=True)
 
     def duplicate_page(self, page_index: int) -> None:
@@ -542,9 +541,7 @@ class PDFDocumentWrapper:
             self._doc.fullcopy_page(page_index, to=page_index + 1)
             self.annotations.on_pages_duplicated(page_index)
             self._page_ops_modified = True
-            self._cache.clear()
-            self._page_size_cache.clear()
-            self._displaylist_cache.clear()
+            self._clear_caches()
             self.push_undo_state(include_pdf_bytes=True)
 
     # ------------------------------------------------------------------
@@ -621,9 +618,7 @@ class PDFDocumentWrapper:
 
             self.file_path = target
             self.file_name = os.path.basename(target)
-            self._cache.clear()
-            self._page_size_cache.clear()
-            self._displaylist_cache.clear()
+            self._clear_caches()
             try:
                 self.file_hash = compute_file_hash(target)
             except Exception as exc:
