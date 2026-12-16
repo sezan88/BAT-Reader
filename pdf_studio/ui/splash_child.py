@@ -14,7 +14,15 @@ from typing import Callable, Optional
 
 from PIL import Image, ImageDraw, ImageFilter, ImageTk
 
-from ui.splash import APP_DISPLAY_NAME, build_gradient_strip, resolve_asset
+from ui.splash import (
+    APP_DISPLAY_NAME,
+    SCROLL_SPEED,
+    SHEEN_ALPHA,
+    SHEEN_PERIOD_S,
+    SHEEN_WIDTH_FRAC,
+    build_gradient_strip,
+    resolve_asset,
+)
 
 logger = logging.getLogger("pdf_studio.splash_child")
 
@@ -221,7 +229,7 @@ def _run_child() -> int:
             lw, lh = logo.size
             pad = int(round(40 * scale))
             gw, gh = lw + pad * 2, lh + pad * 2
-            tint = Image.new("RGBA", (lw, lh), (0xE9, 0x45, 0x60, 255))
+            tint = Image.new("RGBA", (lw, lh), (0x00, 0xE5, 0xFF, 255))
             tint.putalpha(logo.split()[3])
             glow_base = Image.new("RGBA", (gw, gh), (0, 0, 0, 0))
             glow_base.paste(tint, (pad, pad))
@@ -260,7 +268,7 @@ def _run_child() -> int:
     bar_photo_ref: list = [None]
 
     last_pct = ["0%"]
-    pct_item = canvas.create_text(bx + bw, by - int(round(14 * scale)), anchor="se", text="0%", fill="#eaeaea", font=("Segoe UI", 10, "bold"))
+    pct_item = canvas.create_text(bx + bw, by - int(round(14 * scale)), anchor="se", text="0%", fill="#9BE7FF", font=("Segoe UI", 10, "bold"))
     last_status = ["Starting..."]
     status_item = canvas.create_text(w // 2, by + bh + int(round(18 * scale)), anchor="n", text="Starting...", fill="#a0a0b0", font=("Segoe UI", 10))
 
@@ -313,7 +321,7 @@ def _run_child() -> int:
         if debug_splash:
             print(f"SPLASH_FRAME t={(t_f0 - clock.t0)*1000:.1f}ms p={p:.4f} w={fill_w}", file=sys.stderr)
         if fill_w > 0:
-            x_off = int(round(((t_f0 - clock.t0) * 0.65 % 1.0) * bw))
+            x_off = int(round(((t_f0 - clock.t0) * SCROLL_SPEED % 1.0) * bw))
             f_crop = strip.crop((x_off, 0, x_off + fill_w, bh)).convert("RGBA")
             mask = Image.new("L", (fill_w, bh), 0)
             ImageDraw.Draw(mask).rounded_rectangle([0, 0, fill_w - 1, bh - 1], radius=bh // 2, fill=255)

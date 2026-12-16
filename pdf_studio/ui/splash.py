@@ -16,6 +16,12 @@ logger = logging.getLogger("pdf_studio.splash")
 
 APP_DISPLAY_NAME = "BATREADER"
 MIN_SPLASH_SECONDS = 2.6
+GRADIENT_STOPS = ["#00E5FF", "#2979FF", "#7C4DFF", "#00F0C8", "#00E5FF"]
+SCROLL_SPEED = 0.25
+SHEEN_WIDTH_FRAC = 0.18
+SHEEN_PERIOD_S = 1.6
+SHEEN_ALPHA = 0.30
+GLOW_TINT = "#00E5FF"
 
 _FALLBACK_ASSETS = {
     ("assets", "icons", "logo.png"): r"D:\WORKSTATION\PDF READER\Code\pdf_studio\assets\icons\logo.png",
@@ -38,19 +44,73 @@ def resolve_asset(*parts: str) -> Optional[str]:
     return None
 
 
+def _srgb_to_linear(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _linear_to_srgb(c: float) -> float:
+    c = max(0.0, min(1.0, c))
+    return 12.92 * c if c <= 0.0031308 else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+
+def rgb_to_oklab(r: int, g: int, b: int) -> tuple[float, float, float]:
+    lr = _srgb_to_linear(r / 255.0)
+    lg = _srgb_to_linear(g / 255.0)
+    lb = _srgb_to_linear(b / 255.0)
+    l = 0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb
+    m = 0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb
+    s = 0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb
+    l_ = math.copysign(abs(l) ** (1.0 / 3.0), l)
+    m_ = math.copysign(abs(m) ** (1.0 / 3.0), m)
+    s_ = math.copysign(abs(s) ** (1.0 / 3.0), s)
+    return (
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    )
+
+
+def oklab_to_rgb(L: float, a: float, b: float) -> tuple[int, int, int]:
+    l_ = L + 0.3963377774 * a + 0.2158037573 * b
+    m_ = L - 0.1055613458 * a - 0.0638541728 * b
+    s_ = L - 0.0894841775 * a - 1.2914855480 * b
+    l = l_ * l_ * l_
+    m = m_ * m_ * m_
+    s = s_ * s_ * s_
+    lr = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    lg = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    lb = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    return (
+        int(round(_linear_to_srgb(lr) * 255.0)),
+        int(round(_linear_to_srgb(lg) * 255.0)),
+        int(round(_linear_to_srgb(lb) * 255.0)),
+    )
+
+
+def _hex_to_rgb(h: str) -> tuple[int, int, int]:
+    s = h.lstrip("#")
+    return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+
+
 def build_gradient_strip(
     width: int, height: int, saturation: float = 0.85, value: float = 1.0
 ) -> Image.Image:
-    """Build a seamless 2*width RGB rainbow gradient strip for smooth horizontal hue scrolling."""
+    """Build a seamless 2*width RGB Vegapunk palette strip interpolated in OKLab."""
     w = max(2, int(width))
     h = max(1, int(height))
-    hue_1d = Image.frombytes("L", (w, 1), bytes(int(i * 255 / max(1, w - 1)) for i in range(w)))
-    hue_band = hue_1d.resize((w, h), Image.Resampling.NEAREST)
-    s_val = max(0, min(255, int(round(saturation * 255))))
-    v_val = max(0, min(255, int(round(value * 255))))
-    s_band = Image.new("L", (w, h), s_val)
-    v_band = Image.new("L", (w, h), v_val)
-    rgb = Image.merge("HSV", (hue_band, s_band, v_band)).convert("RGB")
+    stops_lab = [rgb_to_oklab(*_hex_to_rgb(c)) for c in GRADIENT_STOPS]
+    n_seg = len(stops_lab) - 1
+    row_bytes = bytearray(w * 3)
+    for x in range(w):
+        u = (x / max(1, w - 1)) * n_seg
+        idx = min(n_seg - 1, int(u))
+        t = u - idx
+        L0, a0, b0 = stops_lab[idx]
+        L1, a1, b1 = stops_lab[idx + 1]
+        r, g, b = oklab_to_rgb(L0 + (L1 - L0) * t, a0 + (a1 - a0) * t, b0 + (b1 - b0) * t)
+        row_bytes[x * 3 : x * 3 + 3] = bytes((r, g, b))
+    row_img = Image.frombytes("RGB", (w, 1), bytes(row_bytes))
+    rgb = row_img.resize((w, h), Image.Resampling.NEAREST)
     strip = Image.new("RGB", (w * 2, h))
     strip.paste(rgb, (0, 0))
     strip.paste(rgb, (w, 0))
