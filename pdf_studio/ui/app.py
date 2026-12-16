@@ -34,6 +34,7 @@ from core.security import (
 )
 from db.storage import StorageManager
 from ui.pomodoro import PomodoroController, PomodoroPopup
+from ui.recent_grid import RecentGrid
 from ui.sidebar import RightSidebar
 from ui.split_view import SplitViewContainer
 from ui.themes import COLORS, apply_global_theme, font_body, font_heading, font_label
