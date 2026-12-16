@@ -505,74 +505,10 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             text_color=COLORS["text_primary"],
         ).pack(anchor="w", padx=36, pady=(12, 8))
 
-        recent_scroll = ctk.CTkScrollableFrame(
-            self.home_frame, fg_color="transparent", corner_radius=8
-        )
-        recent_scroll.pack(fill="both", expand=True, padx=28, pady=(0, 20))
-
-        recents = self.storage.get_recent_files(10)
-        if not recents:
-            ctk.CTkLabel(
-                recent_scroll,
-                text="No recent PDFs yet. Click 'Open PDF' or drag a file here to begin.",
-                font=font_label(),
-                text_color=COLORS["text_secondary"],
-            ).pack(pady=40)
-            return
-
-        grid_frame = ctk.CTkFrame(recent_scroll, fg_color="transparent")
-        grid_frame.pack(fill="both", expand=True)
-
-        self.update_idletasks()
-        available_width = max(400, self.center_stack.winfo_width() - 60)
-        cols = max(2, available_width // 200)
-        for idx, rec in enumerate(recents):
-            r, c = divmod(idx, cols)
-            card = ctk.CTkFrame(
-                grid_frame,
-                fg_color=COLORS["panel"],
-                border_width=1,
-                border_color=COLORS["border"],
-                corner_radius=10,
-                width=180,
-                height=230,
-            )
-            card.grid(row=r, column=c, padx=10, pady=10, sticky="n")
-            card.pack_propagate(False)
-
-            thumb_lbl = tk.Label(card, bg=COLORS["bg"], cursor="hand2")
-            thumb_lbl.pack(pady=(10, 6))
-            if rec.get("thumbnail_png"):
-                try:
-                    im = Image.open(io.BytesIO(rec["thumbnail_png"]))
-                    im.thumbnail((110, 130), Image.Resampling.LANCZOS)
-                    photo = ImageTk.PhotoImage(im)
-                    self._recent_thumbs.append(photo)
-                    thumb_lbl.configure(image=photo)
-                except Exception:
-                    thumb_lbl.configure(text="PDF", fg=COLORS["text_secondary"], width=14, height=7)
-            else:
-                thumb_lbl.configure(text="PDF", fg=COLORS["text_secondary"], width=14, height=7)
-
-            name = rec["file_name"]
-            if len(name) > 22:
-                name = name[:19] + "..."
-            ctk.CTkLabel(
-                card, text=name, font=font_body(bold=True), text_color=COLORS["text_primary"]
-            ).pack(padx=8)
-            date_str = str(rec["last_opened"]).replace("T", " ")[:16]
-            ctk.CTkLabel(
-                card,
-                text=f"{rec['page_count']} pages · {date_str}",
-                font=("Segoe UI", 10),
-                text_color=COLORS["text_secondary"],
-            ).pack(padx=8, pady=(0, 6))
-
-            fpath = rec["file_path"]
-            fhash = rec["file_hash"]
-            for w in (card, thumb_lbl):
-                w.bind("<Button-1>", lambda _e, p=fpath: self.open_pdf_file(p))
-                w.bind("<Button-3>", lambda e, p=fpath, h=fhash: self._recent_context_menu(e, p, h))
+        recents = self.storage.get_recent_files(48)
+        grid = RecentGrid(self.home_frame, on_open_file=self.open_pdf_file)
+        grid.pack(fill="both", expand=True)
+        grid.set_entries(recents)
 
     def _recent_context_menu(self, event: tk.Event, fpath: str, fhash: str) -> None:
         menu = tk.Menu(
