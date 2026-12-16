@@ -29,7 +29,7 @@ logger = logging.getLogger("pdf_studio.splash_child")
 LOADING_SECONDS = 5.5
 FALLBACK_SECONDS = 5.0
 MAX_SPLASH_SECONDS = 15.0
-SPLASH_SPEED = 1.25
+SPLASH_SPEED = 1.6
 AUDIO_START_TIMEOUT = 1.5
 HOLD_TIMEOUT = 45.0
 SOUND_VOLUME = 0.8
@@ -100,6 +100,8 @@ class SplashClock:
         if self.state == "RUNNING":
             assert self.t_play_start is not None
             raw = (now - self.t_play_start) / max(1e-6, self.duration)
+            if raw >= 1.0 - 1e-9:
+                raw = 1.0
             self.progress = max(self.progress, min(1.0, max(0.0, raw)))
             if self.progress >= 1.0:
                 self.progress = 1.0
