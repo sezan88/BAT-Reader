@@ -85,6 +85,7 @@ class ReaderPanel(ctk.CTkFrame):
         self._zoom_render_job: Optional[str] = None
         self._redraw_job: Optional[str] = None
         self._last_layout_size: Tuple[int, int] = (0, 0)
+        self.fit_width_active: bool = False
         self._page_sizes_pt: List[Tuple[float, float]] = []
         self._last_zoom_ts: float = 0.0
         self._latest_by_page: Dict[Tuple[int, str], Tuple[int, Image.Image]] = {}
@@ -348,7 +349,9 @@ class ReaderPanel(ctk.CTkFrame):
         if self.doc and self.current_page > 0:
             self.goto_page(self.current_page - 1)
 
-    def set_zoom(self, new_zoom: float, smooth: bool = False) -> None:
+    def set_zoom(self, new_zoom: float, smooth: bool = False, _from_fit: bool = False) -> None:
+        if not _from_fit:
+            self.fit_width_active = False
         clamped = round(max(0.5, min(4.0, new_zoom)), 2)
         if abs(clamped - self.zoom) < 0.005:
             return
@@ -624,6 +627,8 @@ class ReaderPanel(ctk.CTkFrame):
                     self._pending_renders.discard(k)
                     return
                 except Exception as exc:
+                    if gen != self._render_gen:
+                        return
                     self._pending_renders.discard(k)
                     msg = str(exc)
                     if "main loop" not in msg:
@@ -779,9 +784,48 @@ class ReaderPanel(ctk.CTkFrame):
 
         draw_frame(1)
 
+    def fit_width_zoom(self) -> Optional[float]:
+        """Zoom at which the current page exactly fills the canvas width. None if not computable."""
+        if self.doc is None:
+            return None
+        cw = self.canvas.winfo_width()
+        if cw < 120:
+            return None
+        if len(self._page_sizes_pt) != self.doc.page_count:
+            self._page_sizes_pt = [self.doc.get_page_size(p) for p in range(self.doc.page_count)]
+        idx = max(0, min(self.current_page, len(self._page_sizes_pt) - 1))
+        page_w_pt = self._page_sizes_pt[idx][0]
+        if page_w_pt <= 0:
+            return None
+        return round(max(0.5, min(4.0, (cw - 2 * PAGE_PAD) / page_w_pt)), 2)
+
+    def fit_width(self, enable_auto: bool = True) -> None:
+        """Fit page width to this pane now. While fit_width_active is True it re-fits after every resize."""
+        z = self.fit_width_zoom()
+        if z is None:
+            return
+        self.fit_width_active = enable_auto
+        if abs(z - self.zoom) < 0.005:
+            self.relayout_now()
+        else:
+            self.set_zoom(z, _from_fit=True)
+
+    def _clamp_xview(self) -> None:
+        """Reset horizontal scroll to 0 when content fits, otherwise clamp it into the valid range."""
+        try:
+            cw = max(1, self.canvas.winfo_width())
+            if self._total_scroll_w <= cw:
+                self.canvas.xview_moveto(0.0)
+            else:
+                first, _last = self.canvas.xview()
+                max_first = max(0.0, 1.0 - cw / float(self._total_scroll_w))
+                self.canvas.xview_moveto(max(0.0, min(first, max_first)))
+        except tk.TclError:
+            pass
+
     def relayout_now(self) -> None:
         """Synchronously re-layout for the current canvas size (used by panel animations)."""
-        if self.doc is None:
+        if self.doc is None or not self.winfo_exists():
             return
         if self._configure_after_id is not None:
             try:
@@ -792,26 +836,35 @@ class ReaderPanel(ctk.CTkFrame):
         self._apply_configure()
 
     def _on_canvas_configure(self, _event=None) -> None:
-        if self.doc is None or self._flip_animating:
+        if self.doc is None or self._flip_animating or not self.winfo_exists():
             return
-        cur_size = (self.canvas.winfo_width(), self.canvas.winfo_height())
-        if cur_size == self._last_layout_size:
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        lw, lh = self._last_layout_size
+        if abs(w - lw) < 2 and abs(h - lh) < 2:
             return
         if self._configure_after_id is not None:
             try:
                 self.after_cancel(self._configure_after_id)
             except Exception:
                 pass
-        self._configure_after_id = self.after(60, self._apply_configure)
+        self._configure_after_id = self.after(120, self._apply_configure)
 
     def _apply_configure(self) -> None:
         self._configure_after_id = None
-        if self.doc is not None and not self._flip_animating:
-            self._last_layout_size = (self.canvas.winfo_width(), self.canvas.winfo_height())
-            anchor = self.current_page
-            self._rebuild_layout()
-            self._scroll_to_page_offset(anchor)
-            self.redraw_canvas()
+        if self.doc is None or self._flip_animating or not self.winfo_exists():
+            return
+        self._last_layout_size = (self.canvas.winfo_width(), self.canvas.winfo_height())
+        if self.fit_width_active:
+            z = self.fit_width_zoom()
+            if z is not None and abs(z - self.zoom) >= 0.01:
+                self.set_zoom(z, _from_fit=True)
+                self._clamp_xview()
+                return
+        anchor = self.current_page
+        self._rebuild_layout()
+        self._scroll_to_page_offset(anchor)
+        self._clamp_xview()
+        self.redraw_canvas()
 
     # ------------------------------------------------------------------
     # Multi-page Coordinate Transforms
@@ -1106,7 +1159,7 @@ class ReaderPanel(ctk.CTkFrame):
                 )
                 self.canvas.create_text(
                     cx + 6 * z, cy + 9 * z, anchor="w",
-                    text="📝 Note (dbl-click to edit)",
+                    text="📝 Note",
                     fill="#5d4037",
                     font=("Segoe UI", max(7, int(8 * z)), "bold"),
                 )
@@ -1715,43 +1768,71 @@ class ReaderPanel(ctk.CTkFrame):
     def _open_sticky_editor(self, note: StickyNoteAnnot) -> None:
         self._close_inline_editor(commit=True)
         cx, cy = self._pdf_to_canvas(note.page, note.x, note.y)
-        frame = tk.Frame(self.canvas, bg="#FFF59D", bd=2, relief="ridge")
+        z = max(0.5, self.zoom)
+        w_px = max(140, int(round(note.width * z)))
+        h_px = max(90, int(round(note.height * z)))
+        frame = tk.Frame(
+            self.canvas, bg="#FFF9C4", bd=0,
+            highlightthickness=1, highlightbackground="#FBC02D", highlightcolor="#FBC02D",
+            width=w_px, height=h_px,
+        )
+        frame.pack_propagate(False)
         head = tk.Frame(frame, bg="#FFEE58")
         head.pack(fill="x")
         tk.Label(
-            head, text="Sticky Note (Esc to save)", bg="#FFEE58", fg="#5d4037",
-            font=("Segoe UI", 9, "bold"),
+            head, text="Note (Esc / Ctrl+Enter)", bg="#FFEE58", fg="#5d4037",
+            font=("Segoe UI", 8, "bold"),
         ).pack(side="left", padx=4)
 
         txt = tk.Text(
             frame,
-            width=24,
-            height=6,
             bg="#FFF9C4",
             fg="#212121",
-            font=("Segoe UI", 10),
+            insertbackground="#212121",
+            font=("Segoe UI", max(9, int(round(10 * z)))),
             bd=0,
             wrap="word",
         )
         txt.insert("1.0", note.text)
-        txt.pack(padx=4, pady=4)
+        txt.pack(fill="both", expand=True, padx=4, pady=3)
         txt.focus_set()
 
-        def commit(_event=None) -> None:
-            if not frame.winfo_exists():
-                return
-            note.text = txt.get("1.0", "end").rstrip("\n")
+        def delete_note(_event=None) -> None:
             self._destroy_inline_widget()
             if self.doc:
+                self.doc.annotations.remove_by_id(note.id)
+                if self._selected_annot_id == note.id:
+                    self._selected_annot_id = None
                 self.doc.push_undo_state()
             self.redraw_canvas()
             if self.on_annotations_changed:
                 self.on_annotations_changed()
 
+        def commit(_event=None) -> None:
+            if not frame.winfo_exists():
+                return
+            content = txt.get("1.0", "end-1c")
+            self._destroy_inline_widget()
+            if content.strip():
+                note.text = content
+                if self.doc:
+                    self.doc.push_undo_state()
+            elif self.doc:
+                self.doc.annotations.remove_by_id(note.id)
+                if self._selected_annot_id == note.id:
+                    self._selected_annot_id = None
+            self.redraw_canvas()
+            if self.on_annotations_changed:
+                self.on_annotations_changed()
+
         tk.Button(
-            head, text="✓", bg="#FBC02D", fg="#212121", bd=0, padx=6, command=commit
+            head, text="✓", bg="#FBC02D", fg="#212121", bd=0, padx=5, command=commit
+        ).pack(side="right")
+        tk.Button(
+            head, text="🗑", bg="#FFEE58", fg="#b71c1c", bd=0, padx=4, command=delete_note
         ).pack(side="right")
         txt.bind("<Escape>", commit)
+        txt.bind("<Control-Return>", commit)
         self._inline_commit_fn = commit
         self._inline_widget = frame
         self._inline_editor_win = self.canvas.create_window(cx, cy, anchor="nw", window=frame)

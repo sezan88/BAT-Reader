@@ -269,6 +269,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_ai_summarize=self._on_ai_summarize,
             on_export_page_image=self.open_export_image_dialog,
             on_open_secondary=self.open_secondary_pdf_dialog,
+            on_close_split=self._exit_split_view,
+            on_before_close_split=self._confirm_close_secondary,
         )
 
         self.home_frame = ctk.CTkFrame(
@@ -1018,22 +1020,43 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def toggle_right_sidebar(self) -> None:
         self.right_sidebar.set_open(not self.right_sidebar.is_open, animate=True)
 
+    def _exit_split_view(self) -> None:
+        self.toolbar.set_split_active(False)
+        primary = self.active_doc
+        for doc in list(self._secondary_docs):
+            if doc is primary:
+                continue
+            try:
+                doc.close()
+            except Exception:
+                pass
+        self._secondary_docs.clear()
+        self.set_status_message("Split View disabled.")
+
+    def _confirm_close_secondary(self) -> bool:
+        """Return False to cancel closing the split pane (unsaved annotations on the secondary PDF)."""
+        sec = self.split_view.right_panel.doc
+        if sec is None or sec is self.active_doc or not sec.is_dirty:
+            return True
+        resp = messagebox.askyesnocancel(
+            "Unsaved Changes",
+            f"Save annotations to '{sec.file_name}' before closing the split pane?",
+        )
+        if resp is None:
+            return False
+        if resp is True:
+            return bool(self._save_doc(sec))
+        return True
+
     def toggle_split_view(self) -> None:
         if self.active_doc is None:
             return
-        new_state = not self.split_view.is_split
-        self.split_view.set_split_mode(new_state)
-        self.toolbar.set_split_active(new_state)
-        if not new_state:
-            for doc in self._secondary_docs:
-                try:
-                    doc.close()
-                except Exception:
-                    pass
-            self._secondary_docs.clear()
-        self.set_status_message(
-            "Split View enabled (page flip animation active)." if new_state else "Split View disabled."
-        )
+        if self.split_view.is_split:
+            self.split_view.close_split_view()
+            return
+        self.split_view.set_split_mode(True)
+        self.toolbar.set_split_active(True)
+        self.set_status_message("Split View enabled (page flip animation active).")
 
     def open_search(self) -> None:
         if self.active_doc:
