@@ -292,6 +292,7 @@ def _run_child() -> int:
                     canvas.itemconfigure(status_item, text=txt)
             elif cmd == "ABORT":
                 win.destroy()
+                win.quit()
                 return
 
         p = clock.step()
@@ -368,6 +369,7 @@ def _run_child() -> int:
                 file=sys.stderr,
             )
             win.destroy()
+            win.quit()
 
     win.after(16, _tick)
     win.mainloop()
