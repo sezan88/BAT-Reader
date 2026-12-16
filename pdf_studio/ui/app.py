@@ -75,6 +75,13 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if startup_hooks is not None:
             self.withdraw()
             startup_hooks.on_root_ready(self)
+        slow_s = os.environ.get("BATREADER_DEBUG_SLOW_INIT")
+        if slow_s:
+            try:
+                import time
+                time.sleep(float(slow_s))
+            except Exception:
+                pass
         self.TkdndVersion = TkinterDnD._require(self)
         apply_global_theme()
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -185,8 +186,16 @@ def main() -> None:
         _show_error_dialog("Operation Error", _friendly_error_message(exc_value), app=app)
 
     use_splash = os.environ.get("BATREADER_NO_SPLASH") != "1"
-    splash = None
-    splash_sound_started = False
+    child = None
+
+    def _send(line: str) -> None:
+        if child is None or child.stdin is None:
+            return
+        try:
+            child.stdin.write(line + "\n")
+            child.stdin.flush()
+        except (BrokenPipeError, OSError):
+            pass
 
     try:
         if not use_splash:
@@ -209,124 +218,79 @@ def main() -> None:
             app.mainloop()
             return
 
-        from ui.splash import Splash
-        from ui.splash_sound import SplashSound
-
-        SplashSound.start()
-        splash_sound_started = True
-
-        t_launch = time.perf_counter()
-        splash = Splash()
-        splash.set_target(0.05, "Starting...")
-        splash.pump()
-        logger.info("Splash first frame: %.1f ms", (time.perf_counter() - t_launch) * 1000.0)
-
-        def _prewarm_worker() -> None:
-            for mod_name in (
-                "pymupdf",
-                "pypdf",
-                "PIL.ImageDraw",
-                "numpy",
-                "cryptography.fernet",
-                "keyring",
-                "pyasn1.codec.der.decoder",
-                "stegano.lsb",
-            ):
-                try:
-                    __import__(mod_name)
-                except Exception as _exc:
-                    _ = _exc
-
-        splash.set_target(0.10, "Starting engine")
-        splash.pump()
-        prewarm = threading.Thread(target=_prewarm_worker, daemon=True, name="BATREADER-Prewarm")
-        prewarm.start()
-
-        splash.set_target(0.30, "Loading PDF engine")
-        t_wait0 = time.perf_counter()
-        while prewarm.is_alive() and (time.perf_counter() - t_wait0) < 15.0:
-            prewarm.join(timeout=0.05)
-            splash.pump()
-
-        import customtkinter  # noqa: F401
-        import tkinterdnd2  # noqa: F401
-        splash.set_target(0.50, "Loading interface")
-        splash.pump()
+        try:
+            entry = sys.argv[0] if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+            child = subprocess.Popen(
+                [sys.executable, entry, "--splash-child"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                close_fds=True,
+            )
+        except Exception as exc:
+            logger.warning("Could not start splash child: %s", exc)
+            child = None
 
         from ui.app import PDFStudioApp
-        splash.set_target(0.68, "Loading modules")
-        splash.pump()
 
         class _StartupHooks:
-            def on_root_ready(self, root_app) -> None:
-                nonlocal splash
-                try:
-                    snap = splash.snapshot()
-                    old_splash = splash
-                    splash2 = Splash(master=root_app, state=snap)
-                    splash2.pump(full=False)
-                    old_splash.close()
-                    splash = splash2
-                except Exception as exc:
-                    logger.warning("Splash handoff failed; continuing without splash: %s", exc, exc_info=True)
-                    try:
-                        splash.close()
-                    except Exception:
-                        pass
-                try:
-                    tk._default_root = root_app
-                except AttributeError:
-                    pass
+            def on_root_ready(self, _root_app) -> None:
+                pass
 
-            def on_progress(self, p: float, text: str) -> None:
-                try:
-                    splash.set_target(p, text)
-                    splash.pump(full=False)
-                except Exception as exc:
-                    logger.warning("Splash progress failed: %s", exc)
+            def on_progress(self, _p: float, text: str) -> None:
+                _send(f"STATUS {text}")
 
         app = PDFStudioApp(startup_hooks=_StartupHooks())
         app.report_callback_exception = tk_callback_exception  # type: ignore[method-assign]
+        _send("READY")
 
-        def _on_splash_done() -> None:
-            app.deiconify()
-            app.lift()
-            app.focus_force()
-            if cli_args.file:
-                cli_path = os.path.abspath(cli_args.file)
-                if os.path.isfile(cli_path):
-                    app.after_idle(lambda p=cli_path: app.open_pdf_file(p))
-                else:
-                    app.after_idle(
-                        lambda p=cli_args.file: messagebox.showwarning(
-                            "File Not Found",
-                            f"Could not open the specified file:\n{os.path.basename(p)}",
-                        ),
-                    )
+        t_poll0 = time.monotonic()
 
-        splash.set_target(1.0, "Ready")
-        SplashSound.stop(500)
-        splash.finish(on_done=_on_splash_done)
+        def _poll_child() -> None:
+            done = child is None or child.poll() is not None
+            if not done and (time.monotonic() - t_poll0) > 50.0:
+                try:
+                    child.kill()
+                except Exception:
+                    pass
+                done = True
+            if done:
+                app.deiconify()
+                app.lift()
+                app.focus_force()
+                if cli_args.file:
+                    cli_path = os.path.abspath(cli_args.file)
+                    if os.path.isfile(cli_path):
+                        app.after_idle(lambda p=cli_path: app.open_pdf_file(p))
+                    else:
+                        app.after_idle(
+                            lambda p=cli_args.file: messagebox.showwarning(
+                                "File Not Found",
+                                f"Could not open the specified file:\n{os.path.basename(p)}",
+                            ),
+                        )
+            else:
+                app.after(30, _poll_child)
+
+        app.after(30, _poll_child)
         app.mainloop()
     except Exception as exc:
         logger.critical("Application initialization failed", exc_info=True)
-        if splash is not None:
+        _send("ABORT")
+        if child is not None and child.poll() is None:
             try:
-                splash.close()
-            except Exception:
-                pass
-        if splash_sound_started:
-            try:
-                from ui.splash_sound import SplashSound
-
-                SplashSound.stop(0)
+                child.kill()
+                child.wait(timeout=1)
             except Exception:
                 pass
         _show_error_dialog("Startup Error", _friendly_error_message(exc), app=app)
     finally:
-        if splash is not None:
+        if child is not None and child.poll() is None:
             try:
-                splash.close()
+                _send("ABORT")
+                child.kill()
+                child.wait(timeout=1)
             except Exception:
                 pass
         if app is not None:
