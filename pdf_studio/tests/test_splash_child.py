@@ -9,6 +9,7 @@ from ui.splash_child import (
     FALLBACK_SECONDS,
     HOLD_TIMEOUT,
     MAX_SPLASH_SECONDS,
+    SPLASH_SPEED,
     SplashClock,
     parse_parent_line,
 )
@@ -19,9 +20,10 @@ class TestSplashClock(unittest.TestCase):
         now = [100.0]
         clk = SplashClock(now_fn=lambda: now[0])
         clk.on_audio_started(100.0, 10.0)
+        self.assertAlmostEqual(clk.duration, 10.0 / SPLASH_SPEED)
         samples = []
         for i in range(101):
-            now[0] = 100.0 + i * 0.1
+            now[0] = 100.0 + i * (clk.duration / 100.0)
             if i == 20:
                 clk.set_ready()
             p = clk.step()
@@ -36,8 +38,8 @@ class TestSplashClock(unittest.TestCase):
         now = [10.0]
         clk = SplashClock(now_fn=lambda: now[0])
         clk.on_audio_unavailable()
-        self.assertEqual(clk.duration, FALLBACK_SECONDS)
-        now[0] = 10.0 + FALLBACK_SECONDS
+        self.assertAlmostEqual(clk.duration, FALLBACK_SECONDS / SPLASH_SPEED)
+        now[0] = 10.0 + clk.duration
         self.assertEqual(clk.step(), 1.0)
         self.assertEqual(clk.state, "HOLD")
         now[0] += HOLD_TIMEOUT - 1.0
@@ -47,13 +49,12 @@ class TestSplashClock(unittest.TestCase):
         self.assertEqual(clk.step(), 1.0)
         self.assertEqual(clk.state, "FINISHING")
 
-    def test_max_splash_seconds_cap_and_fade_schedule(self):
+    def test_max_splash_seconds_cap(self):
         now = [0.0]
         clk = SplashClock(now_fn=lambda: now[0])
         clk.on_audio_started(0.0, 30.0)
-        self.assertEqual(clk.duration, MAX_SPLASH_SECONDS)
-        self.assertTrue(clk.music_fade_scheduled)
-        self.assertAlmostEqual(clk.music_fade_at, MAX_SPLASH_SECONDS - 0.5)
+        self.assertAlmostEqual(clk.duration, MAX_SPLASH_SECONDS / SPLASH_SPEED)
+        self.assertFalse(clk.music_fade_scheduled)
 
     def test_parse_parent_line(self):
         self.assertEqual(parse_parent_line("READY\n"), ("READY", ""))

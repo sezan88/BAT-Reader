@@ -21,6 +21,7 @@ logger = logging.getLogger("pdf_studio.splash_child")
 LOADING_SECONDS = 5.5
 FALLBACK_SECONDS = 5.0
 MAX_SPLASH_SECONDS = 15.0
+SPLASH_SPEED = 1.25
 AUDIO_START_TIMEOUT = 1.5
 HOLD_TIMEOUT = 45.0
 SOUND_VOLUME = 0.8
@@ -63,17 +64,15 @@ class SplashClock:
         if d > self.max_seconds:
             logger.warning("Splash audio length %.2fs exceeds MAX_SPLASH_SECONDS (%.2fs); capping.", d, self.max_seconds)
             d = self.max_seconds
-            self.music_fade_scheduled = True
-            self.music_fade_at = t_start + max(0.0, d - 0.5)
         self.t_play_start = float(t_start)
-        self.duration = d
+        self.duration = d / SPLASH_SPEED
         self.state = "RUNNING"
 
     def on_audio_unavailable(self) -> None:
         if self.state != "WAITING_AUDIO":
             return
         self.t_play_start = self._now()
-        self.duration = self.fallback_seconds
+        self.duration = self.fallback_seconds / SPLASH_SPEED
         self.state = "RUNNING"
 
     def set_ready(self) -> None:
@@ -341,6 +340,12 @@ def _run_child() -> int:
 
         if clock.state == "FINISHING" and not fading_out:
             fading_out = True
+            try:
+                import pygame
+                if pygame.mixer.get_init():
+                    pygame.mixer.music.fadeout(400)
+            except Exception:
+                pass
             win.after(50, lambda: _fade_out(time.perf_counter()))
             return
 
