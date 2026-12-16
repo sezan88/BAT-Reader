@@ -23,6 +23,11 @@ if "--splash-child" in sys.argv:
 
     raise SystemExit(_splash_child_main())
 
+if "--bat-fx" in sys.argv:
+    from ui.bat_fx import main as _bat_fx_main
+
+    raise SystemExit(_bat_fx_main())
+
 
 class _LogSanitizeFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
@@ -256,6 +261,10 @@ def main() -> None:
                     pass
                 done = True
             if done:
+                from ui.bat_fx import BatFXHost
+
+                app.bat_fx = BatFXHost(settings_getter=lambda: app._settings_cache)
+                app.after(1200, app.bat_fx.start)
                 app.deiconify()
                 app.lift()
                 app.focus_force()
@@ -286,6 +295,11 @@ def main() -> None:
                 pass
         _show_error_dialog("Startup Error", _friendly_error_message(exc), app=app)
     finally:
+        if app is not None and getattr(app, "bat_fx", None) is not None:
+            try:
+                app.bat_fx.stop()
+            except Exception:
+                pass
         if child is not None and child.poll() is None:
             try:
                 _send("ABORT")

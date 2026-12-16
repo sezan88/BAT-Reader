@@ -590,6 +590,11 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._tabs[tid] = tab
         self._tab_order.append(tid)
         self._activate_tab(tid)
+        if hasattr(self, "bat_fx"):
+            try:
+                self.bat_fx.play(self)
+            except Exception:
+                logger.debug("bat fx skipped", exc_info=True)
 
         # Save thumbnail for Recent Files in background
         def save_recent_worker() -> None:
