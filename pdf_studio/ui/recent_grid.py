@@ -21,10 +21,10 @@ logger = logging.getLogger("pdf_studio.recent_grid")
 
 GAP = 16
 SIDE_MARGIN = 32
-MIN_TILE = 150
-MAX_TILE = 210
-PAD = 10
-TEXT_H = 48
+MIN_TILE = 200
+MAX_TILE = 260
+PAD = 8
+TEXT_H = 44
 SCROLLBAR_ALLOWANCE = 18
 
 

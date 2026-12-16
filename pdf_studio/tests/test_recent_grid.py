@@ -40,6 +40,7 @@ class TestRecentGridWidget(unittest.TestCase):
             entries = [{"file_path": f"C:/fake_{i}.pdf", "file_name": f"doc_{i}.pdf", "page_count": 3} for i in range(12)]
             grid.set_entries(entries)
             root.update()
+            grid._recompute_and_draw(force=True)
             dl = grid.debug_layout()
             self.assertGreaterEqual(dl["cols"], 5)
             self.assertEqual(dl["item_count"], 12)
