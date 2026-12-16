@@ -17,6 +17,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
+if "--splash-child" in sys.argv:
+    from ui.splash_child import main as _splash_child_main
+
+    raise SystemExit(_splash_child_main())
+
 
 class _LogSanitizeFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
