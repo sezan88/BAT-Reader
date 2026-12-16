@@ -36,6 +36,12 @@ COLORS: Dict[str, str] = {
     "danger": "#ef5350",
     "btn_hover": "#23345c",
     "btn_disabled": "#1b243d",
+    "cyan": "#00E5FF",
+    "cyan_dim": "#0A8FA3",
+    "blue": "#2979FF",
+    "violet": "#7C4DFF",
+    "glow": "#0B2A3A",
+    "surface_hi": "#22305a",
 }
 
 _FONT_FAMILY_CACHE: Optional[str] = None
