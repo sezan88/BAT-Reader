@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import queue
@@ -32,7 +33,26 @@ RIM_COLOR = (42, 74, 102, 204)
 # Almost-black transparent color key so antialiased sprite edges blend cleanly on both white and dark pages
 KEY_COLOR = "#010103"
 BAT_VOLUME = 0.9
-STALE_PLAY_S = 0.35
+STALE_PLAY_S = 0.5
+
+
+def _setup_helper_logger() -> logging.Logger:
+    log_dir = os.path.join(os.path.expanduser("~"), ".pdf_studio")
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+    except Exception:
+        pass
+    log_path = os.path.join(log_dir, "bat_fx.log")
+    lg = logging.getLogger("pdf_studio.bat_fx.helper")
+    lg.setLevel(logging.INFO)
+    if not lg.handlers:
+        try:
+            h = RotatingFileHandler(log_path, maxBytes=512 * 1024, backupCount=2, encoding="utf-8")
+            h.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+            lg.addHandler(h)
+        except Exception:
+            pass
+    return lg
 
 SIZE_BUCKETS = (56, 96, 150, 230)
 TILT_ANGLES = (-20, -10, 0, 10, 20)
@@ -190,8 +210,21 @@ class BatFXHost:
             sys.platform != "win32" or os.environ.get("BATREADER_NO_BATFX") == "1"
         )
         self._proc: Optional[subprocess.Popen] = None
+        self._ready_event = threading.Event()
+        self._pending_play: Optional[Tuple[float, int, int, int, int]] = None
         self._last_play_ts: float = 0.0
+        self._last_restart_ts: float = 0.0
         self._restarts: int = 0
+        self._stderr_fh = None
+
+    def _helper_executable(self) -> str:
+        if getattr(sys, "frozen", False):
+            return sys.argv[0]
+        exe_dir = os.path.dirname(sys.executable)
+        pyw = os.path.join(exe_dir, "pythonw.exe")
+        if os.path.basename(sys.executable).lower() == "python.exe" and os.path.isfile(pyw):
+            return pyw
+        return sys.executable
 
     def start(self) -> None:
         if self._disabled or self._proc is not None:
@@ -199,89 +232,136 @@ class BatFXHost:
         try:
             main_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "main.py")
             entry = sys.argv[0] if getattr(sys, "frozen", False) else main_py
+            exe = self._helper_executable()
+            cmd = [exe, entry, "--bat-fx"] if not getattr(sys, "frozen", False) else [exe, "--bat-fx"]
+            log_dir = os.path.join(os.path.expanduser("~"), ".pdf_studio")
+            os.makedirs(log_dir, exist_ok=True)
+            self._stderr_fh = open(os.path.join(log_dir, "bat_fx.log"), "a", encoding="utf-8")
+            self._ready_event.clear()
             kw: Dict[str, Any] = {}
             if sys.platform == "win32":
-                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             self._proc = subprocess.Popen(
-                [sys.executable, entry, "--bat-fx"],
+                cmd,
                 stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr_fh,
                 text=True,
+                encoding="utf-8",
                 bufsize=1,
                 close_fds=True,
                 **kw,
             )
+            logger.info("BatFX helper started pid=%s exe=%s", self._proc.pid, exe)
+            threading.Thread(target=self._read_stdout, args=(self._proc,), daemon=True, name="BatFX-Stdout").start()
         except Exception as exc:
             logger.warning("BatFXHost start failed: %s", exc, exc_info=True)
             self._disabled = True
 
+    def _read_stdout(self, proc: subprocess.Popen) -> None:
+        try:
+            if proc.stdout is None:
+                return
+            for line in proc.stdout:
+                if line.strip() == "READY":
+                    self._ready_event.set()
+                    logger.info("BatFX helper READY")
+                    pend = self._pending_play
+                    self._pending_play = None
+                    if pend is not None:
+                        ts, x, y, w, h = pend
+                        if (time.monotonic() - ts) <= 0.40:
+                            self._send_play(x, y, w, h)
+        except Exception:
+            pass
+
+    def _send_play(self, x: int, y: int, w: int, h: int) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            return
+        self._last_play_ts = time.monotonic()
+        epoch_ms = int(time.time() * 1000)
+        seed = random.randint(1, 999999999)
+        try:
+            self._proc.stdin.write(f"PLAY {epoch_ms} {x} {y} {w} {h} {seed}\n")
+            self._proc.stdin.flush()
+            logger.info("BatFX PLAY sent (%dx%d+%d+%d)", w, h, x, y)
+        except (BrokenPipeError, OSError) as exc:
+            logger.warning("BatFXHost pipe broken: %s", exc)
+            self._proc = None
+
     def play(self, root: tk.Misc) -> None:
         if self._disabled:
+            logger.info("BatFX play skipped: disabled")
             return
         if self._settings_getter is not None:
             try:
                 if not self._settings_getter().get("bat_fx_enabled", True):
+                    logger.info("BatFX play skipped: setting disabled")
                     return
             except Exception:
                 pass
         now = time.monotonic()
         if now - self._last_play_ts < 1.5:
+            logger.info("BatFX play skipped: rate-limited")
             return
         try:
-            if root.state() != "normal":
+            st = root.state()
+            if st not in ("normal", "zoomed") or not root.winfo_viewable():
+                logger.info("BatFX play skipped: state=%s", st)
                 return
             x = int(root.winfo_rootx())
             y = int(root.winfo_rooty())
             w = int(root.winfo_width())
             h = int(root.winfo_height())
-        except Exception:
+        except Exception as exc:
+            logger.info("BatFX play skipped: geometry error (%s)", exc)
             return
         if self._proc is None or self._proc.poll() is not None:
-            if self._restarts >= 1:
-                self._disabled = True
+            if now - self._last_restart_ts < 30.0 and self._restarts >= 1:
+                logger.info("BatFX play skipped: helper dead (restart cooldown)")
                 return
+            self._last_restart_ts = now
             self._restarts += 1
             self._proc = None
             self.start()
             if self._proc is None:
                 return
-        self._last_play_ts = now
-        epoch_ms = int(time.time() * 1000)
-        seed = random.randint(1, 999999999)
-        try:
-            assert self._proc.stdin is not None
-            self._proc.stdin.write(f"PLAY {epoch_ms} {x} {y} {w} {h} {seed}\n")
-            self._proc.stdin.flush()
-        except (BrokenPipeError, OSError) as exc:
-            logger.warning("BatFXHost pipe broken: %s", exc)
-            self._proc = None
-            if self._restarts >= 1:
-                self._disabled = True
+        if not self._ready_event.is_set():
+            self._pending_play = (now, x, y, w, h)
+            logger.info("BatFX play queued: helper not ready yet")
+            return
+        self._send_play(x, y, w, h)
 
     def stop(self) -> None:
         proc = self._proc
         self._proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=0.5)
-        except Exception:
+        if proc is not None:
             try:
-                proc.kill()
+                if proc.stdin:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
             except Exception:
                 pass
+            try:
+                proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if self._stderr_fh is not None:
+            try:
+                self._stderr_fh.close()
+            except Exception:
+                pass
+            self._stderr_fh = None
 
 
 def _run_helper() -> int:
     if sys.platform != "win32":
         return 0
+    hlog = _setup_helper_logger()
     try:
         import ctypes
 
@@ -339,7 +419,8 @@ def _run_helper() -> int:
 
     def _stdin_reader() -> None:
         try:
-            for line in sys.stdin:
+            stream = sys.stdin if sys.stdin is not None else os.fdopen(0, "r", encoding="utf-8", errors="replace")
+            for line in stream:
                 cmd, args = parse_bat_command(line)
                 if cmd != "IGNORE":
                     cmd_q.put((cmd, args))
@@ -348,6 +429,27 @@ def _run_helper() -> int:
             cmd_q.put(("QUIT", None))
 
     threading.Thread(target=_stdin_reader, daemon=True, name="BatFX-Stdin").start()
+
+    # Apply WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW to top-level HWND
+    try:
+        import ctypes
+
+        overlay.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(overlay.winfo_id()) or overlay.winfo_id()
+        GWL_EXSTYLE = -20
+        ex = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        ex_new = ex | 0x00080000 | 0x00000020 | 0x08000000 | 0x00000080
+        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex_new)
+        hlog.info("BatFX overlay hwnd=%s ex_style=0x%x", hwnd, ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE))
+    except Exception as exc:
+        hlog.info("BatFX ex_style setup skipped: %s", exc)
+
+    if sys.stdout is not None:
+        try:
+            sys.stdout.write("READY\n")
+            sys.stdout.flush()
+        except Exception:
+            pass
 
     playing = [False]
     bat_items: List[int] = []
@@ -369,14 +471,27 @@ def _run_helper() -> int:
         playing[0] = True
         overlay.geometry(f"{w}x{h}+{x}+{y}")
         overlay.deiconify()
+        overlay.update_idletasks()
+        try:
+            overlay.attributes("-topmost", True)
+            overlay.lift()
+        except tk.TclError:
+            pass
         specs = make_bat_specs(w, h, seed)
         while len(bat_items) < len(specs):
             bat_items.append(canvas.create_image(0, 0, anchor="center", state="hidden"))
         if sound is not None:
             try:
-                sound.play()
-            except Exception:
-                pass
+                import pygame
+
+                ch = pygame.mixer.find_channel(True)
+                if ch is not None:
+                    ch.play(sound)
+                    hlog.info("BatFX sound playing busy=%s len=%.3fs", ch.get_busy(), audio_len)
+                else:
+                    sound.play()
+            except Exception as exc:
+                hlog.info("BatFX sound play error: %s", exc)
         t0 = time.perf_counter()
         eff_dur = min(DURATION_S, audio_len)
         costs: List[float] = []

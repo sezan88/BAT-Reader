@@ -202,12 +202,20 @@ def main() -> None:
         except (BrokenPipeError, OSError):
             pass
 
+    def ensure_bat_fx(target_app) -> None:
+        if getattr(target_app, "bat_fx", None) is None:
+            from ui.bat_fx import BatFXHost
+
+            target_app.bat_fx = BatFXHost(settings_getter=lambda: target_app._settings_cache)
+            target_app.bat_fx.start()
+
     try:
         if not use_splash:
             from ui.app import PDFStudioApp
 
             app = PDFStudioApp()
             app.report_callback_exception = tk_callback_exception  # type: ignore[method-assign]
+            ensure_bat_fx(app)
 
             if cli_args.file:
                 cli_path = os.path.abspath(cli_args.file)
@@ -261,10 +269,7 @@ def main() -> None:
                     pass
                 done = True
             if done:
-                from ui.bat_fx import BatFXHost
-
-                app.bat_fx = BatFXHost(settings_getter=lambda: app._settings_cache)
-                app.after(1200, app.bat_fx.start)
+                ensure_bat_fx(app)
                 app.deiconify()
                 app.lift()
                 app.focus_force()
