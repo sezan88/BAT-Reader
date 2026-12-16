@@ -69,8 +69,12 @@ def _parse_dnd_paths(raw_data: str) -> List[str]:
 class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     """Production PDF Reader & Editor desktop application."""
 
-    def __init__(self) -> None:
+    def __init__(self, startup_hooks=None) -> None:
         super().__init__()
+        _p = startup_hooks.on_progress if startup_hooks is not None else (lambda *_a: None)
+        if startup_hooks is not None:
+            self.withdraw()
+            startup_hooks.on_root_ready(self)
         self.TkdndVersion = TkinterDnD._require(self)
         apply_global_theme()
 
@@ -82,12 +86,15 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         # Core services
         self.storage = StorageManager()
+        _p(0.78, "Opening storage")
         self.vault = SecretVault()
+        _p(0.82, "Preparing secure vault")
         self.tracker = ReadingTracker(self.storage)
         self.ai_service = AISidebarService(self.vault)
         self.cloud_sync = CloudSyncManager(self.storage, self.vault)
         self.tts = TTSManager()
         self.pomodoro = PomodoroController(self.storage)
+        _p(0.87, "Starting services")
 
         settings = self.storage.get_settings()
         self.reading_mode: str = str(settings.get("reading_mode", "dark"))
@@ -115,13 +122,16 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._closing: bool = False
 
         self._build_layout()
+        _p(0.92, "Building interface")
         self._bind_shortcuts()
         self._setup_dnd()
+        _p(0.95, "Wiring shortcuts")
 
         self.pomodoro.add_listener(self._refresh_status_bar)
         self._show_home_screen()
         self._refresh_toolbar_state()
         self._refresh_status_bar()
+        _p(0.98, "Almost ready")
         self.after(1000, self._tick_1s)
         self.after(250, self._pomodoro_loop)
         self.cloud_sync.flush_offline_queue_async(

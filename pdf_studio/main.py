@@ -117,8 +117,14 @@ def _friendly_error_message(exc_value: BaseException) -> str:
         return "The requested file could not be found."
     if isinstance(exc_value, MemoryError):
         return "The application ran out of memory for this operation. Try a lower zoom level."
+    log_path = os.path.join(os.path.expanduser("~"), ".pdf_studio", "pdf_studio.log")
+    if os.environ.get("BATREADER_DEBUG") == "1":
+        import traceback
+        tb_lines = traceback.format_exception(type(exc_value), exc_value, exc_value.__traceback__)
+        tail = "".join(tb_lines[-15:])
+        return f"{type(exc_value).__name__}: {exc_value}\n\nLog: {log_path}\n\n{tail}"
     if msg and _has_file_log():
-        return "An unexpected error occurred. Details have been saved to the application log."
+        return f"An unexpected error occurred. Details have been saved to:\n{log_path}"
     return "An unexpected error occurred."
 
 
