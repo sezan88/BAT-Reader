@@ -26,6 +26,7 @@ GLOW_TINT = "#00E5FF"
 _FALLBACK_ASSETS = {
     ("assets", "icons", "logo.png"): r"D:\WORKSTATION\PDF READER\Code\pdf_studio\assets\icons\logo.png",
     ("assets", "sounds", "loading.mp3"): r"D:\WORKSTATION\PDF READER\Code\pdf_studio\assets\sounds\loading.mp3",
+    ("assets", "sounds", "bat_sound.mp3"): r"D:\WORKSTATION\PDF READER\Code\pdf_studio\assets\sounds\bat_sound.mp3",
 }
 
 
