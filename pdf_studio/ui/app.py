@@ -74,7 +74,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.TkdndVersion = TkinterDnD._require(self)
         apply_global_theme()
 
-        self.title("PDF Studio")
+        self.title("BAT RΞΔDΞR 🦇")
         self.geometry("1380x860")
         self.minsize(980, 620)
         self.configure(fg_color=COLORS["bg"])
@@ -432,9 +432,15 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         ctk.CTkLabel(
             brand_row,
-            text="PDF Studio",
+            text="BAT RΞΔDΞR ",
             font=("Segoe UI", 26, "bold"),
             text_color=COLORS["text_primary"],
+        ).pack(side="left")
+        ctk.CTkLabel(
+            brand_row,
+            text="🦇",
+            font=("Segoe UI", 26, "bold"),
+            text_color="#000000",
         ).pack(side="left")
         ctk.CTkLabel(
             hero,

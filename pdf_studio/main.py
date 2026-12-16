@@ -160,43 +160,150 @@ def main() -> None:
     sys.excepthook = handle_exception
     threading.excepthook = handle_thread_exception
 
+    def tk_callback_exception(exc_type, exc_value, exc_tb) -> None:
+        logger.error("Tkinter callback error", exc_info=(exc_type, exc_value, exc_tb))
+        now = time.monotonic()
+        sig = (exc_type.__name__, str(exc_value))
+        if now - _cb_last_seen.get(sig, 0.0) < 5.0:
+            return
+        _cb_timestamps[:] = [t for t in _cb_timestamps if now - t < 30.0]
+        if len(_cb_timestamps) >= 3:
+            return
+        _cb_last_seen[sig] = now
+        _cb_timestamps.append(now)
+        _show_error_dialog("Operation Error", _friendly_error_message(exc_value), app=app)
+
+    use_splash = os.environ.get("BATREADER_NO_SPLASH") != "1"
+    splash = None
+    splash_sound_started = False
+
     try:
+        if not use_splash:
+            from ui.app import PDFStudioApp
+
+            app = PDFStudioApp()
+            app.report_callback_exception = tk_callback_exception  # type: ignore[method-assign]
+
+            if cli_args.file:
+                cli_path = os.path.abspath(cli_args.file)
+                if os.path.isfile(cli_path):
+                    app.after_idle(lambda p=cli_path: app.open_pdf_file(p))
+                else:
+                    app.after_idle(
+                        lambda p=cli_args.file: messagebox.showwarning(
+                            "File Not Found",
+                            f"Could not open the specified file:\n{os.path.basename(p)}",
+                        ),
+                    )
+            app.mainloop()
+            return
+
+        from ui.splash import Splash
+        from ui.splash_sound import SplashSound
+
+        SplashSound.start()
+        splash_sound_started = True
+
+        t_launch = time.perf_counter()
+        splash = Splash()
+        splash.set_target(0.05, "Starting...")
+        splash.pump()
+        logger.info("Splash first frame: %.1f ms", (time.perf_counter() - t_launch) * 1000.0)
+
+        def _prewarm_worker() -> None:
+            for mod_name in (
+                "pymupdf",
+                "pypdf",
+                "PIL.ImageDraw",
+                "numpy",
+                "cryptography.fernet",
+                "keyring",
+                "pyasn1.codec.der.decoder",
+                "stegano.lsb",
+            ):
+                try:
+                    __import__(mod_name)
+                except Exception as _exc:
+                    _ = _exc
+
+        splash.set_target(0.10, "Starting engine")
+        splash.pump()
+        prewarm = threading.Thread(target=_prewarm_worker, daemon=True, name="BATREADER-Prewarm")
+        prewarm.start()
+
+        splash.set_target(0.30, "Loading PDF engine")
+        t_wait0 = time.perf_counter()
+        while prewarm.is_alive() and (time.perf_counter() - t_wait0) < 15.0:
+            prewarm.join(timeout=0.05)
+            splash.pump()
+
+        import customtkinter  # noqa: F401
+        import tkinterdnd2  # noqa: F401
+        splash.set_target(0.50, "Loading interface")
+        splash.pump()
+
         from ui.app import PDFStudioApp
+        splash.set_target(0.68, "Loading modules")
+        splash.pump()
 
-        app = PDFStudioApp()
+        class _StartupHooks:
+            def on_root_ready(self, root_app) -> None:
+                nonlocal splash
+                snap = splash.snapshot()
+                old_splash = splash
+                splash2 = Splash(master=root_app, state=snap)
+                splash2.pump()
+                old_splash.close()
+                splash = splash2
 
-        def tk_callback_exception(exc_type, exc_value, exc_tb) -> None:
-            logger.error("Tkinter callback error", exc_info=(exc_type, exc_value, exc_tb))
-            now = time.monotonic()
-            sig = (exc_type.__name__, str(exc_value))
-            if now - _cb_last_seen.get(sig, 0.0) < 5.0:
-                return
-            _cb_timestamps[:] = [t for t in _cb_timestamps if now - t < 30.0]
-            if len(_cb_timestamps) >= 3:
-                return
-            _cb_last_seen[sig] = now
-            _cb_timestamps.append(now)
-            _show_error_dialog("Operation Error", _friendly_error_message(exc_value), app=app)
+            def on_progress(self, p: float, text: str) -> None:
+                splash.set_target(p, text)
+                splash.pump()
 
+        app = PDFStudioApp(startup_hooks=_StartupHooks())
         app.report_callback_exception = tk_callback_exception  # type: ignore[method-assign]
 
-        if cli_args.file:
-            cli_path = os.path.abspath(cli_args.file)
-            if os.path.isfile(cli_path):
-                app.after_idle(lambda p=cli_path: app.open_pdf_file(p))
-            else:
-                app.after_idle(
-                    lambda p=cli_args.file: messagebox.showwarning(
-                        "File Not Found",
-                        f"Could not open the specified file:\n{os.path.basename(p)}",
-                    ),
-                )
+        def _on_splash_done() -> None:
+            app.deiconify()
+            app.lift()
+            app.focus_force()
+            if cli_args.file:
+                cli_path = os.path.abspath(cli_args.file)
+                if os.path.isfile(cli_path):
+                    app.after_idle(lambda p=cli_path: app.open_pdf_file(p))
+                else:
+                    app.after_idle(
+                        lambda p=cli_args.file: messagebox.showwarning(
+                            "File Not Found",
+                            f"Could not open the specified file:\n{os.path.basename(p)}",
+                        ),
+                    )
 
+        splash.set_target(1.0, "Ready")
+        SplashSound.stop(500)
+        splash.finish(on_done=_on_splash_done)
         app.mainloop()
     except Exception as exc:
         logger.critical("Application initialization failed", exc_info=True)
+        if splash is not None:
+            try:
+                splash.close()
+            except Exception:
+                pass
+        if splash_sound_started:
+            try:
+                from ui.splash_sound import SplashSound
+
+                SplashSound.stop(0)
+            except Exception:
+                pass
         _show_error_dialog("Startup Error", _friendly_error_message(exc), app=app)
     finally:
+        if splash is not None:
+            try:
+                splash.close()
+            except Exception:
+                pass
         if app is not None:
             try:
                 app.storage.close()
