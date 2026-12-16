@@ -59,6 +59,55 @@ class TestBatFXPure(unittest.TestCase):
                 h.start()
                 h.stop()
 
+    def test_host_ready_handshake_pending_play_and_states(self):
+        import io, time as _t, types
+
+        class FakeRoot:
+            def __init__(self, st="normal", vis=True):
+                self._st = st
+                self._vis = vis
+
+            def state(self):
+                return self._st
+
+            def winfo_viewable(self):
+                return self._vis
+
+            def winfo_rootx(self):
+                return 10
+
+            def winfo_rooty(self):
+                return 20
+
+            def winfo_width(self):
+                return 1280
+
+            def winfo_height(self):
+                return 720
+
+        sent = []
+        fake_stdin = types.SimpleNamespace(write=lambda s: sent.append(s), flush=lambda: None, close=lambda: None)
+        fake_proc = types.SimpleNamespace(
+            pid=999,
+            stdin=fake_stdin,
+            stdout=io.StringIO("READY\n"),
+            poll=lambda: None,
+            wait=lambda timeout=0.5: 0,
+            kill=lambda: None,
+        )
+        with patch.object(sys, "platform", "win32"), patch("subprocess.Popen", return_value=fake_proc):
+            h = BatFXHost()
+            h.start()
+            _t.sleep(0.05)
+            # iconic skipped
+            h.play(FakeRoot("iconic", True))
+            self.assertEqual(len(sent), 0)
+            # zoomed allowed
+            h.play(FakeRoot("zoomed", True))
+            self.assertEqual(len(sent), 1)
+            self.assertTrue(sent[0].startswith("PLAY "))
+            h.stop()
+
 
 if __name__ == "__main__":
     unittest.main()
