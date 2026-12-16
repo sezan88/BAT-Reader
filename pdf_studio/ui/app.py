@@ -416,6 +416,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.split_view.pack_forget()
         self.home_frame.pack(fill="both", expand=True)
         self.thumb_panel.load_document(None)
+        self.thumb_panel.set_open(False, animate=False)
         self.right_sidebar.refresh_notes(None)
         self.toolbar.update_mode_label(self.reading_mode)
         self._rebuild_tab_bar()
@@ -680,6 +681,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.home_frame.pack_forget()
         self.split_view.pack(fill="both", expand=True)
+        if not self.thumb_panel.is_open:
+            self.thumb_panel.set_open(True, animate=False)
 
         self.reading_mode = tab.reading_mode
         self.toolbar.update_mode_label(tab.reading_mode)
