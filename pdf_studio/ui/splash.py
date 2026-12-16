@@ -326,11 +326,14 @@ class Splash:
         if text:
             self._status_text = text
 
-    def pump(self) -> None:
+    def pump(self, full: bool = True) -> None:
         if self._closed:
             return
         try:
-            self.win.update()
+            if full:
+                self.win.update()
+            else:
+                self.win.update_idletasks()
         except tk.TclError:
             pass
 
@@ -442,3 +445,35 @@ class Splash:
         self._photos.clear()
         self._glow_frames.clear()
         self._bar_photo = None
+
+
+def render_frame_image(progress: float, hue_phase: float = 0.0, width: int = 720, height: int = 500) -> Image.Image:
+    """Render a standalone splash frame to an RGB PIL Image without creating a Tk window."""
+    bg = Image.new("RGB", (width, height), (0x12, 0x13, 0x24))
+    bw, bh = 420, 8
+    bx, by = (width - bw) // 2, int(height * 0.78)
+    d = ImageDraw.Draw(bg)
+    d.rounded_rectangle([bx, by, bx + bw, by + bh], radius=bh // 2, fill=(0x26, 0x33, 0x54))
+    p = max(0.0, min(1.0, float(progress)))
+    if p > 0.0:
+        fill_w = max(bh, int(round(p * bw)))
+        strip = build_gradient_strip(bw, bh)
+        x_off = int(round((hue_phase % 1.0) * bw))
+        f_crop = strip.crop((x_off, 0, x_off + fill_w, bh))
+        mask = Image.new("L", (fill_w, bh), 0)
+        ImageDraw.Draw(mask).rounded_rectangle([0, 0, fill_w - 1, bh - 1], radius=bh // 2, fill=255)
+        bg.paste(f_crop, (bx, by), mask)
+    return bg
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--frames", required=True)
+    args = ap.parse_args()
+    os.makedirs(args.frames, exist_ok=True)
+    for pct in (0, 25, 50, 75, 100):
+        out = os.path.join(args.frames, f"splash_{pct}.png")
+        render_frame_image(pct / 100.0, hue_phase=pct / 100.0).save(out)
+        print(out)

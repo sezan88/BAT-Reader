@@ -255,16 +255,30 @@ def main() -> None:
         class _StartupHooks:
             def on_root_ready(self, root_app) -> None:
                 nonlocal splash
-                snap = splash.snapshot()
-                old_splash = splash
-                splash2 = Splash(master=root_app, state=snap)
-                splash2.pump()
-                old_splash.close()
-                splash = splash2
+                try:
+                    snap = splash.snapshot()
+                    old_splash = splash
+                    splash2 = Splash(master=root_app, state=snap)
+                    splash2.pump(full=False)
+                    old_splash.close()
+                    splash = splash2
+                except Exception as exc:
+                    logger.warning("Splash handoff failed; continuing without splash: %s", exc, exc_info=True)
+                    try:
+                        splash.close()
+                    except Exception:
+                        pass
+                try:
+                    tk._default_root = root_app
+                except AttributeError:
+                    pass
 
             def on_progress(self, p: float, text: str) -> None:
-                splash.set_target(p, text)
-                splash.pump()
+                try:
+                    splash.set_target(p, text)
+                    splash.pump(full=False)
+                except Exception as exc:
+                    logger.warning("Splash progress failed: %s", exc)
 
         app = PDFStudioApp(startup_hooks=_StartupHooks())
         app.report_callback_exception = tk_callback_exception  # type: ignore[method-assign]
