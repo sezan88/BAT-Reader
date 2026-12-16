@@ -556,7 +556,7 @@ class PDFDocumentWrapper:
     # ------------------------------------------------------------------
     # Save with embedded + native PDF annotations & backup
     # ------------------------------------------------------------------
-    def save(self, output_path: Optional[str] = None, create_backup: bool = True) -> str:
+    def save(self, output_path: Optional[str] = None, create_backup: bool = False) -> str:
         """Write document + all annotations to output_path (or current file_path)."""
         target = os.path.abspath(output_path or self.file_path)
 
@@ -572,13 +572,6 @@ class PDFDocumentWrapper:
                 if EMBEDDED_ANNOT_NAME in out_doc.embfile_names():
                     out_doc.embfile_del(EMBEDDED_ANNOT_NAME)
                 out_doc.embfile_add(EMBEDDED_ANNOT_NAME, buffer_=payload, desc="PDF Studio Annotations")
-
-                if create_backup and os.path.exists(target):
-                    bak_path = target + ".bak"
-                    try:
-                        shutil.copy2(target, bak_path)
-                    except Exception as exc:
-                        logger.warning("Backup creation failed: %s", exc)
 
                 target_dir = os.path.dirname(target) or "."
                 os.makedirs(target_dir, exist_ok=True)

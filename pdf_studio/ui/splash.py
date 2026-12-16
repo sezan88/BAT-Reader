@@ -44,7 +44,7 @@ def build_gradient_strip(
     """Build a seamless 2*width RGB rainbow gradient strip for smooth horizontal hue scrolling."""
     w = max(2, int(width))
     h = max(1, int(height))
-    hue_1d = Image.linear_gradient("L").resize((w, 1), Image.Resampling.BILINEAR)
+    hue_1d = Image.frombytes("L", (w, 1), bytes(int(i * 255 / max(1, w - 1)) for i in range(w)))
     hue_band = hue_1d.resize((w, h), Image.Resampling.NEAREST)
     s_val = max(0, min(255, int(round(saturation * 255))))
     v_val = max(0, min(255, int(round(value * 255))))

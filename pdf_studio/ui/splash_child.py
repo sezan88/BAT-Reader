@@ -18,6 +18,7 @@ from ui.splash import APP_DISPLAY_NAME, build_gradient_strip, resolve_asset
 
 logger = logging.getLogger("pdf_studio.splash_child")
 
+LOADING_SECONDS = 5.5
 FALLBACK_SECONDS = 5.0
 MAX_SPLASH_SECONDS = 15.0
 AUDIO_START_TIMEOUT = 1.5
@@ -158,12 +159,11 @@ def _run_child() -> int:
 
             if not pygame.mixer.get_init():
                 pygame.mixer.init()
-            length_s = float(pygame.mixer.Sound(path).get_length())
             pygame.mixer.music.load(path)
             pygame.mixer.music.set_volume(SOUND_VOLUME)
             t_play = time.perf_counter()
             pygame.mixer.music.play(loops=0)
-            msg_q.put(("AUDIO_OK", (t_play, length_s)))
+            msg_q.put(("AUDIO_OK", (t_play, LOADING_SECONDS)))
         except Exception as exc:
             logger.info("Splash child audio unavailable: %s", exc)
             msg_q.put(("AUDIO_UNAVAIL", None))
@@ -178,7 +178,6 @@ def _run_child() -> int:
         except Exception:
             msg_q.put(("ABORT", "ERR"))
 
-    threading.Thread(target=_sound_worker, daemon=True, name="BATREADER-ChildAudio").start()
     threading.Thread(target=_stdin_worker, daemon=True, name="BATREADER-ChildStdin").start()
 
     win = tk.Tk()
@@ -266,8 +265,10 @@ def _run_child() -> int:
     last_status = ["Starting..."]
     status_item = canvas.create_text(w // 2, by + bh + int(round(18 * scale)), anchor="n", text="Starting...", fill="#a0a0b0", font=("Segoe UI", 10))
 
+    threading.Thread(target=_sound_worker, daemon=True, name="BATREADER-ChildAudio").start()
     win.update()
-    first_frame_ms = (time.perf_counter() - clock.t0) * 1000.0
+    t_start = time.perf_counter()
+    first_frame_ms = (t_start - clock.t0) * 1000.0
     audio_len_s = 0.0
     fade_triggered = False
     fading_out = False
@@ -313,7 +314,7 @@ def _run_child() -> int:
         if debug_splash:
             print(f"SPLASH_FRAME t={(t_f0 - clock.t0)*1000:.1f}ms p={p:.4f} w={fill_w}", file=sys.stderr)
         if fill_w > 0:
-            x_off = int(round(((t_f0 - clock.t0) * 0.35 % 1.0) * bw))
+            x_off = int(round(((t_f0 - clock.t0) * 0.65 % 1.0) * bw))
             f_crop = strip.crop((x_off, 0, x_off + fill_w, bh)).convert("RGBA")
             mask = Image.new("L", (fill_w, bh), 0)
             ImageDraw.Draw(mask).rounded_rectangle([0, 0, fill_w - 1, bh - 1], radius=bh // 2, fill=255)
@@ -340,13 +341,7 @@ def _run_child() -> int:
 
         if clock.state == "FINISHING" and not fading_out:
             fading_out = True
-            try:
-                import pygame
-                if pygame.mixer.get_init():
-                    pygame.mixer.music.fadeout(300)
-            except Exception:
-                pass
-            win.after(150, lambda: _fade_out(time.perf_counter()))
+            win.after(50, lambda: _fade_out(time.perf_counter()))
             return
 
         win.after(16, _tick)

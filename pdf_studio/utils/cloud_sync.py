@@ -258,11 +258,7 @@ class CloudSyncManager:
         ).timestamp()
 
         if remote_dt > local_mtime + 2.0:
-            # Remote is newer -> backup local and download remote
-            try:
-                shutil.copy2(abs_path, abs_path + ".bak")
-            except Exception:
-                pass
+            # Remote is newer -> download remote
             req = service.files().get_media(fileId=remote_id)
             buf = io.BytesIO()
             downloader = MediaIoBaseDownload(buf, req)

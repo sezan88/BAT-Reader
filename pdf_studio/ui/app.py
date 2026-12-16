@@ -847,7 +847,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def _save_doc_silent(self, doc: PDFDocumentWrapper) -> None:
         """Auto-save without status bar message spam."""
         try:
-            doc.save(create_backup=False)
+            doc.save()
             doc.invalidate_cache()
             logger.info("Auto-saved: %s", doc.file_name)
         except Exception as exc:
@@ -855,11 +855,11 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def _save_doc(self, doc: PDFDocumentWrapper, output_path: Optional[str] = None) -> bool:
         try:
-            saved_path = doc.save(output_path=output_path, create_backup=True)
+            saved_path = doc.save(output_path=output_path)
             doc.invalidate_cache()
             if self.split_view.active_panel.doc is doc:
                 self.split_view.active_panel.request_render()
-            self.set_status_message(f"Saved '{os.path.basename(saved_path)}' (backup created).")
+            self.set_status_message(f"Saved '{os.path.basename(saved_path)}'.")
             return True
         except PermissionError as exc:
             messagebox.showerror(
