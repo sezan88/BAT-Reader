@@ -50,6 +50,8 @@ class Toolbar(ctk.CTkFrame):
         self._tool_buttons: Dict[str, ctk.CTkButton] = {}
         self._action_buttons: Dict[str, ctk.CTkButton] = {}
         self._tts_visible: bool = False
+        self._last_doc_sig = None
+        self._last_btn_sig = None
 
         # Primary Bar
         self.primary = ctk.CTkFrame(self, fg_color=COLORS["panel"], height=42, corner_radius=0)
@@ -87,7 +89,7 @@ class Toolbar(ctk.CTkFrame):
             "open": "open", "save": "save", "undo": "undo", "redo": "redo",
             "search": "search", "zoom_out": "zoom_out", "zoom_in": "zoom_in",
             "split_view": "split", "focus": "focus", "present": "present",
-            "settings": "settings", "pointer": "pointer", "select": "select",
+            "settings": "settings", "pointer": "pointer", "arrow": "pointer", "select": "select",
             "highlighter": "highlighter", "pen": "pen", "eraser": "eraser",
             "text": "text", "image": "image", "sticky": "sticky", "shape": "shape",
             "tts": "tts",

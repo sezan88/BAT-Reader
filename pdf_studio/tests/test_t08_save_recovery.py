@@ -26,7 +26,7 @@ class TestT08SaveRecovery(unittest.TestCase):
             self.assertEqual(w.page_count, 1)
             self.assertTrue(w.is_dirty)
 
-            with patch("os.replace", side_effect=PermissionError("locked")):
+            with patch("os.replace", side_effect=PermissionError("locked")), patch("shutil.copyfile", side_effect=PermissionError("locked")):
                 with self.assertRaises(PermissionError):
                     w.save()
 

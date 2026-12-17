@@ -9,19 +9,11 @@ import threading
 
 logger = logging.getLogger("pdf_studio.splash_sound")
 
-_FALLBACK_SOUND = r"D:\WORKSTATION\PDF READER\Code\pdf_studio\assets\sounds\loading.mp3"
+from ui.assets import resolve_asset
 
 
 def _resolve_sound_path() -> str | None:
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    candidates = [os.path.join(base, "assets", "sounds", "loading.mp3")]
-    if hasattr(sys, "_MEIPASS"):
-        candidates.append(os.path.join(getattr(sys, "_MEIPASS"), "assets", "sounds", "loading.mp3"))
-    candidates.append(_FALLBACK_SOUND)
-    for p in candidates:
-        if os.path.isfile(p):
-            return p
-    return None
+    return resolve_asset("assets", "sounds", "loading.mp3")
 
 
 class SplashSound:

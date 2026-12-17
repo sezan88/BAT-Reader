@@ -89,11 +89,11 @@ class RecentGrid(tk.Frame):
         self._relayout_job: Optional[str] = None
         self._gen: int = 0
         self._hover_idx: Optional[int] = None
-        self._focus_idx: int = 0
 
         self._tile_bg_cache: Dict[Tuple[int, str], ImageTk.PhotoImage] = {}
         self._thumb_src_cache: OrderedDict[str, Image.Image] = OrderedDict()
-        self._thumb_tk_cache: Dict[Tuple[str, int, int], ImageTk.PhotoImage] = {}
+        self._thumb_tk_cache: OrderedDict[Tuple[str, int, int], ImageTk.PhotoImage] = OrderedDict()
+        self._inflight_thumbs: set[str] = set()
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="HomeThumb")
         self._item_rects: List[Tuple[int, int, int, int]] = []
 
@@ -102,7 +102,7 @@ class RecentGrid(tk.Frame):
         self.canvas.bind("<Leave>", self._on_leave)
         self.canvas.bind("<Button-1>", self._on_click)
         self.canvas.bind("<Enter>", lambda _e: self.canvas.bind_all("<MouseWheel>", self._on_mousewheel))
-        self.canvas.bind("<Leave>", lambda _e: (self._on_leave(_e), self.canvas.unbind_all("<MouseWheel>")))
+        self.canvas.bind("<Leave>", lambda _e: self.canvas.unbind_all("<MouseWheel>"), add="+")
 
     def _on_yview(self, *args) -> None:
         self.canvas.yview(*args)
@@ -119,7 +119,6 @@ class RecentGrid(tk.Frame):
         self._entries = list(entries)
         self._gen += 1
         self._hover_idx = None
-        self._focus_idx = 0
         self._recompute_and_draw(force=True)
 
     def _on_configure(self, event: tk.Event) -> None:
@@ -263,6 +262,9 @@ class RecentGrid(tk.Frame):
             src = self._thumb_src_cache[fpath]
             self._store_scaled_thumb(fpath, src, pw, ph)
             return
+        if fpath in self._inflight_thumbs:
+            return
+        self._inflight_thumbs.add(fpath)
 
         def worker() -> None:
             try:
@@ -280,15 +282,28 @@ class RecentGrid(tk.Frame):
                     doc.close()
                 if gen == self._gen and self.winfo_exists():
                     self.after(0, lambda: self._on_thumb_ready(fpath, im, pw, ph, gen))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Thumbnail worker failed for %s: %s", fpath, exc)
+            finally:
+                self._inflight_thumbs.discard(fpath)
 
         self._executor.submit(worker)
 
     def _store_scaled_thumb(self, fpath: str, src: Image.Image, pw: int, ph: int) -> None:
         im = src.copy()
         im.thumbnail((max(8, pw - 4), max(8, ph - 4)), Image.Resampling.LANCZOS)
-        self._thumb_tk_cache[(fpath, pw, ph)] = ImageTk.PhotoImage(im, master=self.canvas)
+        key = (fpath, pw, ph)
+        self._thumb_tk_cache[key] = ImageTk.PhotoImage(im, master=self.canvas)
+        self._thumb_tk_cache.move_to_end(key)
+        while len(self._thumb_tk_cache) > 300:
+            self._thumb_tk_cache.popitem(last=False)
+
+    def destroy(self) -> None:
+        try:
+            self._executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        super().destroy()
 
     def _on_thumb_ready(self, fpath: str, im: Image.Image, pw: int, ph: int, gen: int) -> None:
         if gen != self._gen or not self.winfo_exists():

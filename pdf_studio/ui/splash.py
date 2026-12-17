@@ -23,26 +23,7 @@ SHEEN_PERIOD_S = 1.6
 SHEEN_ALPHA = 0.30
 GLOW_TINT = "#00E5FF"
 
-_FALLBACK_ASSETS = {
-    ("assets", "icons", "logo.png"): r"D:\WORKSTATION\PDF READER\Code\pdf_studio\assets\icons\logo.png",
-    ("assets", "sounds", "loading.mp3"): r"D:\WORKSTATION\PDF READER\Code\pdf_studio\assets\sounds\loading.mp3",
-    ("assets", "sounds", "bat_sound.mp3"): r"D:\WORKSTATION\PDF READER\Code\pdf_studio\assets\sounds\bat_sound.mp3",
-}
-
-
-def resolve_asset(*parts: str) -> Optional[str]:
-    """Resolve an asset path relative to project root, _MEIPASS, or known fallback."""
-    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    candidates = [os.path.join(base, *parts)]
-    if hasattr(sys, "_MEIPASS"):
-        candidates.append(os.path.join(getattr(sys, "_MEIPASS"), *parts))
-    fb = _FALLBACK_ASSETS.get(tuple(parts))
-    if fb:
-        candidates.append(fb)
-    for p in candidates:
-        if os.path.isfile(p):
-            return p
-    return None
+from ui.assets import resolve_asset  # noqa: F401
 
 
 def _srgb_to_linear(c: float) -> float:

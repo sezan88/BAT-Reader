@@ -42,7 +42,7 @@ def _setup_helper_logger() -> logging.Logger:
         os.makedirs(log_dir, exist_ok=True)
     except Exception:
         pass
-    log_path = os.path.join(log_dir, "bat_fx.log")
+    log_path = os.path.join(log_dir, "bat_fx_helper.log")
     lg = logging.getLogger("pdf_studio.bat_fx.helper")
     lg.setLevel(logging.INFO)
     if not lg.handlers:
@@ -210,6 +210,7 @@ class BatFXHost:
             sys.platform != "win32" or os.environ.get("BATREADER_NO_BATFX") == "1"
         )
         self._proc: Optional[subprocess.Popen] = None
+        self._proc_lock = threading.Lock()
         self._ready_event = threading.Event()
         self._pending_play: Optional[Tuple[float, int, int, int, int]] = None
         self._last_play_ts: float = 0.0
@@ -236,7 +237,7 @@ class BatFXHost:
             cmd = [exe, entry, "--bat-fx"] if not getattr(sys, "frozen", False) else [exe, "--bat-fx"]
             log_dir = os.path.join(os.path.expanduser("~"), ".pdf_studio")
             os.makedirs(log_dir, exist_ok=True)
-            self._stderr_fh = open(os.path.join(log_dir, "bat_fx.log"), "a", encoding="utf-8")
+            self._stderr_fh = open(os.path.join(log_dir, "bat_fx_parent.log"), "a", encoding="utf-8")
             self._ready_event.clear()
             kw: Dict[str, Any] = {}
             if sys.platform == "win32":
@@ -276,18 +277,19 @@ class BatFXHost:
             pass
 
     def _send_play(self, x: int, y: int, w: int, h: int) -> None:
-        if self._proc is None or self._proc.stdin is None:
-            return
-        self._last_play_ts = time.monotonic()
-        epoch_ms = int(time.time() * 1000)
-        seed = random.randint(1, 999999999)
-        try:
-            self._proc.stdin.write(f"PLAY {epoch_ms} {x} {y} {w} {h} {seed}\n")
-            self._proc.stdin.flush()
-            logger.info("BatFX PLAY sent (%dx%d+%d+%d)", w, h, x, y)
-        except (BrokenPipeError, OSError) as exc:
-            logger.warning("BatFXHost pipe broken: %s", exc)
-            self._proc = None
+        with self._proc_lock:
+            if self._proc is None or self._proc.stdin is None:
+                return
+            self._last_play_ts = time.monotonic()
+            epoch_ms = int(time.time() * 1000)
+            seed = random.randint(1, 999999999)
+            try:
+                self._proc.stdin.write(f"PLAY {epoch_ms} {x} {y} {w} {h} {seed}\n")
+                self._proc.stdin.flush()
+                logger.info("BatFX PLAY sent (%dx%d+%d+%d)", w, h, x, y)
+            except (BrokenPipeError, OSError) as exc:
+                logger.warning("BatFXHost pipe broken: %s", exc)
+                self._proc = None
 
     def play(self, root: tk.Misc) -> None:
         if self._disabled:
@@ -412,7 +414,7 @@ def _run_helper() -> int:
                 sound.set_volume(BAT_VOLUME)
                 audio_len = float(sound.get_length())
         except Exception as exc:
-            logger.info("BatFX sound unavailable: %s", exc)
+            hlog.info("BatFX sound unavailable: %s", exc)
             sound = None
 
     cmd_q: queue.Queue[Tuple[str, Any]] = queue.Queue()

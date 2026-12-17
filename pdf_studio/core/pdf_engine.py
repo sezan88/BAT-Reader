@@ -10,6 +10,7 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -592,11 +593,25 @@ class PDFDocumentWrapper:
                     if target == self.file_path:
                         live_bytes = self._doc.tobytes()
                         self._doc.close()
-                    replaced = False
+                    replaced, last_exc = False, None
                     try:
-                        os.replace(tmp_path, target)
-                        replaced = True
-                        if os.path.exists(target):
+                        for attempt in range(8):
+                            try:
+                                os.replace(tmp_path, target)
+                                replaced = True
+                                break
+                            except PermissionError as exc:
+                                last_exc = exc
+                                time.sleep(0.08 * (attempt + 1))
+                        if not replaced:
+                            try:
+                                shutil.copyfile(tmp_path, target)
+                                replaced = True
+                                if os.path.exists(tmp_path):
+                                    os.remove(tmp_path)
+                            except OSError as exc:
+                                last_exc = exc
+                        if replaced and os.path.exists(target):
                             try:
                                 shutil.copymode(target, target)
                             except Exception:
@@ -608,6 +623,10 @@ class PDFDocumentWrapper:
                             else:
                                 self._doc = pymupdf.open("pdf", live_bytes)
                             self._strip_studio_from_live_doc()
+                    if not replaced:
+                        raise PermissionError(
+                            f"Could not overwrite the PDF ({last_exc}). Your edits are saved in: {tmp_path}"
+                        ) from last_exc
 
                     if target != self.file_path:
                         new_doc = pymupdf.open(target)

@@ -53,6 +53,8 @@ def get_primary_font() -> str:
     global _FONT_FAMILY_CACHE
     if _FONT_FAMILY_CACHE is not None:
         return _FONT_FAMILY_CACHE
+    if tk._default_root is None:
+        return "Segoe UI"
     try:
         families = set(tkfont.families())
         _FONT_FAMILY_CACHE = "Inter" if "Inter" in families else "Segoe UI"
@@ -137,6 +139,16 @@ def resolve_tool_cursor(tool_name: str, canvas: Optional[tk.Canvas] = None) -> s
                 return spec
 
     return builtin_fallbacks.get(tool_name, "arrow")
+
+
+def get_dpi_scale(widget: Optional[tk.Misc] = None) -> float:
+    """Return DPI scale factor (>= 1.0) for a Tk widget."""
+    if widget is None:
+        return 1.0
+    try:
+        return max(1.0, float(widget.winfo_fpixels("1i")) / 96.0)
+    except Exception:
+        return 1.0
 
 
 def apply_global_theme() -> None:

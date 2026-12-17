@@ -802,8 +802,9 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         try:
             saved_path = doc.save(output_path=output_path)
             doc.invalidate_cache()
-            if self.split_view.active_panel.doc is doc:
-                self.split_view.active_panel.request_render()
+            for panel in (self.split_view.left_panel, self.split_view.right_panel):
+                if panel.doc is doc:
+                    panel.request_render()
             self.set_status_message(f"Saved '{os.path.basename(saved_path)}'.")
             return True
         except PermissionError as exc:
@@ -1445,6 +1446,9 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_applied=self._on_settings_applied,
         )
 
+    def get_settings(self) -> dict:
+        return dict(self._settings_cache)
+
     def _on_settings_applied(self) -> None:
         self._settings_cache = self.storage.get_settings()
         settings = self._settings_cache
@@ -1751,7 +1755,8 @@ class MergePDFDialog(_BaseModal):
                 )
                 self.after(0, lambda: self._done(res))
             except Exception as exc:
-                self.after(0, lambda: self._fail(str(exc)))
+                msg = str(exc)
+                self.after(0, lambda m=msg: self._fail(m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1885,7 +1890,8 @@ class SplitPDFDialog(_BaseModal):
                     ),
                 )
             except Exception as exc:
-                self.after(0, lambda: messagebox.showerror("Split Failed", str(exc)))
+                msg = str(exc)
+                self.after(0, lambda m=msg: messagebox.showerror("Split Failed", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1962,7 +1968,8 @@ class ExportImageDialog(_BaseModal):
                     lambda: (messagebox.showinfo("Export Complete", f"Saved image to:\n{path}"), self.destroy()),
                 )
             except Exception as exc:
-                self.after(0, lambda: messagebox.showerror("Export Failed", str(exc)))
+                msg = str(exc)
+                self.after(0, lambda m=msg: messagebox.showerror("Export Failed", m))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -2027,7 +2034,8 @@ class SignatureVerifyDialog(_BaseModal):
             sigs = verify_pdf_signatures(file_path)
             self.after(0, lambda: self._render(sigs))
         except Exception as exc:
-            self.after(0, lambda: self.loading.configure(text=f"Verification failed: {exc}"))
+            msg = str(exc)
+            self.after(0, lambda m=msg: self.loading.configure(text=f"Verification failed: {m}"))
 
     def _render(self, sigs) -> None:
         self.loading.destroy()
@@ -2116,7 +2124,8 @@ class StegoScanDialog(_BaseModal):
                 )
                 self.after(0, lambda: self._render_report(report))
             except Exception as exc:
-                self.after(0, lambda: self.status_lbl.configure(text=f"Scan error: {exc}"))
+                msg = str(exc)
+                self.after(0, lambda m=msg: self.status_lbl.configure(text=f"Scan error: {m}"))
 
         threading.Thread(target=worker, daemon=True).start()
 

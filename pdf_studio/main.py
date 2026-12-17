@@ -171,8 +171,8 @@ def main() -> None:
             try:
                 app.after(0, lambda m=msg: _show_error_dialog("Unexpected Error", m, app=app))
                 return
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning("Could not schedule thread exception dialog: %s", exc)
 
     sys.excepthook = handle_exception
     threading.excepthook = handle_thread_exception
@@ -202,11 +202,23 @@ def main() -> None:
         except (BrokenPipeError, OSError):
             pass
 
+    def _open_cli_file(target_app, file_arg: str) -> None:
+        cli_path = os.path.abspath(file_arg)
+        if os.path.isfile(cli_path):
+            target_app.after_idle(lambda p=cli_path: target_app.open_pdf_file(p))
+        else:
+            target_app.after_idle(
+                lambda p=file_arg: messagebox.showwarning(
+                    "File Not Found",
+                    f"Could not open the specified file:\n{os.path.basename(p)}",
+                ),
+            )
+
     def ensure_bat_fx(target_app) -> None:
         if getattr(target_app, "bat_fx", None) is None:
             from ui.bat_fx import BatFXHost
 
-            target_app.bat_fx = BatFXHost(settings_getter=lambda: target_app._settings_cache)
+            target_app.bat_fx = BatFXHost(settings_getter=target_app.get_settings)
             target_app.bat_fx.start()
 
     try:
@@ -218,16 +230,7 @@ def main() -> None:
             ensure_bat_fx(app)
 
             if cli_args.file:
-                cli_path = os.path.abspath(cli_args.file)
-                if os.path.isfile(cli_path):
-                    app.after_idle(lambda p=cli_path: app.open_pdf_file(p))
-                else:
-                    app.after_idle(
-                        lambda p=cli_args.file: messagebox.showwarning(
-                            "File Not Found",
-                            f"Could not open the specified file:\n{os.path.basename(p)}",
-                        ),
-                    )
+                _open_cli_file(app, cli_args.file)
             app.mainloop()
             return
 
@@ -261,6 +264,11 @@ def main() -> None:
         t_poll0 = time.monotonic()
 
         def _poll_child() -> None:
+            try:
+                if not app.winfo_exists():
+                    return
+            except tk.TclError:
+                return
             done = child is None or child.poll() is not None
             if not done and (time.monotonic() - t_poll0) > 50.0:
                 try:
@@ -274,16 +282,7 @@ def main() -> None:
                 app.lift()
                 app.focus_force()
                 if cli_args.file:
-                    cli_path = os.path.abspath(cli_args.file)
-                    if os.path.isfile(cli_path):
-                        app.after_idle(lambda p=cli_path: app.open_pdf_file(p))
-                    else:
-                        app.after_idle(
-                            lambda p=cli_args.file: messagebox.showwarning(
-                                "File Not Found",
-                                f"Could not open the specified file:\n{os.path.basename(p)}",
-                            ),
-                        )
+                    _open_cli_file(app, cli_args.file)
             else:
                 app.after(30, _poll_child)
 
