@@ -139,6 +139,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._show_home_screen()
         self._refresh_toolbar_state()
         self._refresh_status_bar()
+        if os.environ.get("BATREADER_DEBUG_LAYOUT") == "1":
+            self.after(100, lambda: self.debug_dump_layout("after_open_pdf"))
         _p(0.98, "Almost ready")
         self.after(1000, self._tick_1s)
         self.after(250, self._pomodoro_loop)
@@ -149,6 +151,14 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_done=lambda _ok: self.after(0, self.right_sidebar._refresh_key_banner)
         )
         self.protocol("WM_DELETE_WINDOW", self._on_app_close)
+        if os.environ.get("BATREADER_DEBUG_LAYOUT") == "1":
+            self.after(200, lambda: self.debug_dump_layout("startup"))
+            self._layout_cfg_job = None
+            def _on_body_cfg(_e=None):
+                if self._layout_cfg_job is not None:
+                    self.after_cancel(self._layout_cfg_job)
+                self._layout_cfg_job = self.after(150, lambda: self.debug_dump_layout("resize"))
+            self.body_frame.bind("<Configure>", _on_body_cfg, add="+")
 
     def _apply_app_icon(self) -> None:
         icons_dir = os.path.join(
@@ -424,6 +434,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._rebuild_home_screen()
         self._refresh_toolbar_state()
         self._refresh_status_bar()
+        if os.environ.get("BATREADER_DEBUG_LAYOUT") == "1":
+            self.after(100, lambda: self.debug_dump_layout("after_open_pdf"))
 
     def _rebuild_home_screen(self) -> None:
         for child in self.home_frame.winfo_children():
@@ -646,6 +658,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._rebuild_tab_bar()
         self._refresh_toolbar_state()
         self._refresh_status_bar()
+        if os.environ.get("BATREADER_DEBUG_LAYOUT") == "1":
+            self.after(100, lambda: self.debug_dump_layout("after_open_pdf"))
 
     def close_active_tab(self) -> None:
         if self._active_tab_id:
@@ -867,6 +881,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.tracker.update_position(panel.current_page, panel.zoom)
         self._refresh_toolbar_state()
         self._refresh_status_bar()
+        if os.environ.get("BATREADER_DEBUG_LAYOUT") == "1":
+            self.after(100, lambda: self.debug_dump_layout("after_open_pdf"))
 
     def _on_annotations_changed(self) -> None:
         self._rebuild_tab_bar()
@@ -985,6 +1001,47 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if self._focus_mode:
             return
         self.thumb_panel.set_open(not self.thumb_panel.is_open, animate=True)
+        if os.environ.get("BATREADER_DEBUG_LAYOUT") == "1":
+            self.debug_dump_layout("toggle_thumbnails_immediate")
+            self.after(400, lambda: self.debug_dump_layout("toggle_thumbnails_400ms"))
+
+    def debug_dump_layout(self, tag: str = "") -> None:
+        if os.environ.get("BATREADER_DEBUG_LAYOUT") != "1":
+            return
+        try:
+            win_w, win_h = self.winfo_width(), self.winfo_height()
+            slaves = [type(w).__name__ for w in self.body_frame.pack_slaves()]
+            logger.info("[LAYOUT:%s] win=%dx%d pack_slaves=%s", tag, win_w, win_h, slaves)
+            for w in self.body_frame.winfo_children():
+                mgr = w.winfo_manager()
+                info = {}
+                if mgr == "pack":
+                    info = w.pack_info()
+                elif mgr == "grid":
+                    info = w.grid_info()
+                prop = w.pack_propagate() if mgr == "pack" else (w.grid_propagate() if mgr == "grid" else None)
+                extra = ""
+                if w is self.thumb_panel:
+                    extra = (
+                        f" inner_x={w._inner.winfo_x()} anim_x={w._anim_x:.1f}"
+                        f" is_open={w._is_open} animating={w._animating} anim_job={w._anim_job}"
+                    )
+                logger.info(
+                    "[LAYOUT:%s]   %s mgr=%s info=%s geom=%dx%d+%d+%d reqw=%d prop=%s%s",
+                    tag,
+                    type(w).__name__,
+                    mgr,
+                    info,
+                    w.winfo_width(),
+                    w.winfo_height(),
+                    w.winfo_x(),
+                    w.winfo_y(),
+                    w.winfo_reqwidth(),
+                    prop,
+                    extra,
+                )
+        except Exception as exc:
+            logger.warning("[LAYOUT:%s] dump failed: %s", tag, exc)
 
     def toggle_right_sidebar(self) -> None:
         self.right_sidebar.set_open(not self.right_sidebar.is_open, animate=True)
