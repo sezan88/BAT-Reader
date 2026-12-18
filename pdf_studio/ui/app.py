@@ -271,6 +271,10 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         # 3. Main Body (Left Thumbnails | Center Split/Reader or Home | Right AI/Notes)
         self.body_frame = ctk.CTkFrame(self, fg_color=COLORS["bg"], corner_radius=0)
         self.body_frame.pack(fill="both", expand=True)
+        self.body_frame.grid_rowconfigure(0, weight=1)
+        self.body_frame.grid_columnconfigure(0, weight=0, minsize=0)
+        self.body_frame.grid_columnconfigure(1, weight=1)
+        self.body_frame.grid_columnconfigure(2, weight=0, minsize=0)
 
         self.thumb_panel = ThumbnailPanel(
             self.body_frame,
@@ -282,12 +286,14 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_export_page_image=self.open_export_image_dialog,
             on_slot_resized=lambda: self.split_view.relayout_now(),
         )
-        self.thumb_panel.pack(side="left", fill="y")
+        self.thumb_panel.grid(row=0, column=0, sticky="nsew")
+        self.body_frame.grid_columnconfigure(0, minsize=self.thumb_panel.scaled_width())
 
         self.center_stack = ctk.CTkFrame(
             self.body_frame, fg_color=COLORS["bg"], corner_radius=0
         )
-        self.center_stack.pack(side="left", fill="both", expand=True)
+        self.center_stack.grid(row=0, column=1, sticky="nsew")
+        self.center_stack.grid_propagate(False)
 
         self.split_view = SplitViewContainer(
             self.center_stack,
@@ -313,7 +319,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_open_settings=self.open_settings_dialog,
             get_selected_text_cb=lambda: self.split_view.active_panel._selected_text,
         )
-        self.right_sidebar.pack(side="right", fill="y")
+        self.right_sidebar.grid(row=0, column=2, sticky="nsew")
 
         # 4. Bottom Status Bar
         self.status_bar = ctk.CTkFrame(
@@ -1022,10 +1028,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 prop = w.pack_propagate() if mgr == "pack" else (w.grid_propagate() if mgr == "grid" else None)
                 extra = ""
                 if w is self.thumb_panel:
-                    extra = (
-                        f" inner_x={w._inner.winfo_x()} anim_x={w._anim_x:.1f}"
-                        f" is_open={w._is_open} animating={w._animating} anim_job={w._anim_job}"
-                    )
+                    extra = f" is_open={w._is_open} relayout_job={w._relayout_job}"
                 logger.info(
                     "[LAYOUT:%s]   %s mgr=%s info=%s geom=%dx%d+%d+%d reqw=%d prop=%s%s",
                     tag,
@@ -1147,8 +1150,10 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.tab_bar.pack_forget()
                 self.toolbar.pack_forget()
                 self.status_bar.pack_forget()
-                self.thumb_panel.pack_forget()
-                self.right_sidebar.pack_forget()
+                self.thumb_panel.grid_remove()
+                self.body_frame.grid_columnconfigure(0, minsize=0)
+                self.right_sidebar.grid_remove()
+                self.body_frame.grid_columnconfigure(2, minsize=0)
                 self.update_idletasks()
                 self.attributes("-fullscreen", True)
                 self.lift()
@@ -1161,8 +1166,9 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.toolbar.pack(fill="x", before=self.body_frame)
                 self.status_bar.pack(fill="x", side="bottom")
                 if self.thumb_panel.is_open:
-                    self.thumb_panel.pack(side="left", fill="y", before=self.center_stack)
-                self.right_sidebar.pack(side="right", fill="y", after=self.center_stack)
+                    self.thumb_panel.grid(row=0, column=0, sticky="nsew")
+                    self.body_frame.grid_columnconfigure(0, minsize=self.thumb_panel.scaled_width())
+                self.right_sidebar.grid(row=0, column=2, sticky="nsew")
                 try:
                     geom = getattr(self, "_pre_focus_geometry", None)
                     if geom:
