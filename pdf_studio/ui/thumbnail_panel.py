@@ -166,7 +166,6 @@ class ThumbnailPanel(ctk.CTkFrame):
         self._doc = doc
         self._current_page = current_page
         self._selected_pages = {current_page} if doc else set()
-        self._pending_thumbs.clear()
         self._load_generation += 1
         gen = self._load_generation
 
