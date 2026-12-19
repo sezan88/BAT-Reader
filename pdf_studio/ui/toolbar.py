@@ -95,6 +95,16 @@ class Toolbar(ctk.CTkFrame):
 
         tk.Frame(self, height=1, bg=COLORS["border"]).pack(fill="x")
 
+        self._search_state: Dict[str, Any] = {"open": False, "query": "", "count": "0 of 0"}
+        self._search_debounce_id: Optional[str] = None
+        self._tool_before_search: Optional[str] = None
+        self._search_had_focus: bool = False
+        self._search_caret: int = 0
+        self._search_host: Any = None
+        self._search_entry: Optional[ctk.CTkEntry] = None
+        self._search_count_lbl: Optional[ctk.CTkLabel] = None
+        self._nav_search_group: Optional[ctk.CTkFrame] = None
+
         self._build_primary_bar()
         self.rebuild_context_bar()
 
@@ -357,6 +367,19 @@ class Toolbar(ctk.CTkFrame):
     # Contextual Bar Builders
     # ------------------------------------------------------------------
     def rebuild_context_bar(self) -> None:
+        prev_entry = getattr(self, "_search_entry", None)
+        if prev_entry is not None and prev_entry.winfo_exists():
+            try:
+                f = self.focus_get()
+                self._search_had_focus = f is prev_entry or f is getattr(prev_entry, "_entry", None)
+                self._search_caret = prev_entry.index("insert")
+            except Exception:
+                self._search_had_focus = False
+        else:
+            self._search_had_focus = False
+        self._search_entry = None
+        self._search_count_lbl = None
+        self._nav_search_group = None
         self._nav_page_entry = None
         self._nav_total_lbl = None
         for child in self.context_bar.winfo_children():
@@ -381,6 +404,67 @@ class Toolbar(ctk.CTkFrame):
         else:
             self._build_navigation_options(c)
 
+    # ------------------------------------------------------------------
+    # Search UI Host Methods (SRCH1)
+    # ------------------------------------------------------------------
+    def show_search_ui(self) -> None:
+        was_open = bool(self._search_state.get("open"))
+        if not was_open:
+            cur_tool = self.tool_state.active_tool
+            if cur_tool not in ("arrow", "select", "sticky"):
+                self._tool_before_search = cur_tool
+                self.tool_state.active_tool = "arrow"
+                self._refresh_tool_buttons()
+            else:
+                self._tool_before_search = None
+        self._search_state["open"] = True
+        if not was_open or self._search_entry is None or not self._search_entry.winfo_exists():
+            self.rebuild_context_bar()
+        self.focus_search_entry(select_all=True)
+
+    def hide_search_ui(self) -> None:
+        if self._search_debounce_id is not None:
+            try:
+                self.after_cancel(self._search_debounce_id)
+            except Exception:
+                pass
+            self._search_debounce_id = None
+        was_open = bool(self._search_state.get("open"))
+        self._search_state = {"open": False, "query": "", "count": "0 of 0"}
+        self._search_had_focus = False
+        prev_tool = self._tool_before_search
+        self._tool_before_search = None
+        if prev_tool and self.tool_state.active_tool == "arrow":
+            self.tool_state.active_tool = prev_tool
+            self._refresh_tool_buttons()
+        if was_open:
+            self.rebuild_context_bar()
+
+    def set_search_count_text(self, text: str) -> None:
+        self._search_state["count"] = text
+        lbl = self._search_count_lbl
+        if lbl is not None and lbl.winfo_exists():
+            lbl.configure(text=text)
+
+    def focus_search_entry(self, select_all: bool = True) -> None:
+        entry = self._search_entry
+        if entry is not None and entry.winfo_exists():
+            entry.focus_set()
+            if select_all:
+                try:
+                    entry.select_range(0, "end")
+                except Exception:
+                    pass
+
+    def _close_search_from_ui(self) -> str:
+        self.hide_search_ui()
+        host = self._search_host
+        if host is not None:
+            host.hide()
+            if hasattr(host, "focus_canvas"):
+                host.focus_canvas()
+        return "break"
+
     def _build_navigation_options(self, c: tk.Widget) -> None:
         cur = getattr(self, "_cur_page", 0)
         tot = getattr(self, "_cur_total", 0)
@@ -391,8 +475,11 @@ class Toolbar(ctk.CTkFrame):
         nav_bar.grid_columnconfigure(1, weight=0)
         nav_bar.grid_columnconfigure(2, weight=1, uniform="navside")
 
+        left_grp = ctk.CTkFrame(nav_bar, fg_color="transparent")
+        left_grp.grid(row=0, column=0, sticky="w")
+
         thumbs_btn = ctk.CTkButton(
-            nav_bar,
+            left_grp,
             text="",
             image=get_icon("thumbs", 16, ICON_PRIMARY),
             width=34,
@@ -403,9 +490,108 @@ class Toolbar(ctk.CTkFrame):
             state="normal" if tot > 0 else "disabled",
             command=self.cb["toggle_thumbs"],
         )
-        thumbs_btn.grid(row=0, column=0, sticky="w", padx=(4, 0), pady=4)
+        thumbs_btn.pack(side="left", padx=(4, 0), pady=4)
         CTkTooltip(thumbs_btn, "Toggle Thumbnail Panel (Ctrl+B)")
         self._nav_thumbs_btn = thumbs_btn
+
+        if self._search_state.get("open"):
+            s_grp = ctk.CTkFrame(left_grp, fg_color="transparent")
+            s_grp.pack(side="left", padx=(8, 0))
+            self._nav_search_group = s_grp
+
+            s_entry = ctk.CTkEntry(
+                s_grp,
+                placeholder_text="Search in PDF...",
+                width=220,
+                height=24,
+                font=font_body(),
+                fg_color=COLORS["surface"],
+                border_color=COLORS["cyan_dim"],
+            )
+            q_val = self._search_state.get("query", "")
+            if q_val:
+                s_entry.insert(0, q_val)
+            s_entry.pack(side="left", padx=(0, 4), pady=4)
+            self._search_entry = s_entry
+
+            _ignore_keys = {
+                "Shift_L", "Shift_R", "Control_L", "Control_R",
+                "Alt_L", "Alt_R", "Left", "Right", "Up", "Down",
+                "Home", "End", "Return", "Escape",
+            }
+
+            def _schedule_query(evt=None) -> None:
+                if evt is not None and getattr(evt, "keysym", "") in _ignore_keys:
+                    return
+                q = s_entry.get()
+                self._search_state["query"] = q
+                if self._search_debounce_id is not None:
+                    try:
+                        self.after_cancel(self._search_debounce_id)
+                    except Exception:
+                        pass
+                def _run() -> None:
+                    self._search_debounce_id = None
+                    if self._search_host is not None:
+                        self._search_host.set_query(q)
+                self._search_debounce_id = self.after(200, _run)
+
+            def _on_return(_e=None) -> str:
+                if self._search_host is not None:
+                    self._search_host.next()
+                return "break"
+
+            def _on_shift_return(_e=None) -> str:
+                if self._search_host is not None:
+                    self._search_host.prev()
+                return "break"
+
+            s_entry.bind("<KeyRelease>", _schedule_query)
+            s_entry.bind("<Return>", _on_return)
+            s_entry.bind("<Shift-Return>", _on_shift_return)
+            s_entry.bind("<Escape>", lambda _e: self._close_search_from_ui())
+
+            c_lbl = ctk.CTkLabel(
+                s_grp,
+                text=self._search_state.get("count", "0 of 0"),
+                width=58,
+                anchor="center",
+                font=font_body(),
+                text_color=COLORS["text_secondary"],
+            )
+            c_lbl.pack(side="left", padx=2, pady=4)
+            self._search_count_lbl = c_lbl
+
+            up_btn = ctk.CTkButton(
+                s_grp, text="▲", width=28, height=24, fg_color=COLORS["surface"],
+                hover_color=COLORS["btn_hover"],
+                command=lambda: self._search_host.prev() if self._search_host is not None else None,
+            )
+            up_btn.pack(side="left", padx=1, pady=4)
+            CTkTooltip(up_btn, "Previous match (Shift+Enter)")
+
+            dn_btn = ctk.CTkButton(
+                s_grp, text="▼", width=28, height=24, fg_color=COLORS["surface"],
+                hover_color=COLORS["btn_hover"],
+                command=lambda: self._search_host.next() if self._search_host is not None else None,
+            )
+            dn_btn.pack(side="left", padx=1, pady=4)
+            CTkTooltip(dn_btn, "Next match (Enter)")
+
+            close_btn = ctk.CTkButton(
+                s_grp, text="✕", width=28, height=24, fg_color="transparent",
+                hover_color=COLORS["btn_hover"],
+                command=self._close_search_from_ui,
+            )
+            close_btn.pack(side="left", padx=(1, 0), pady=4)
+            CTkTooltip(close_btn, "Close search (Esc)")
+
+            if self._search_had_focus:
+                try:
+                    s_entry.focus_set()
+                    s_entry.icursor(self._search_caret)
+                except Exception:
+                    pass
 
         cluster = ctk.CTkFrame(nav_bar, fg_color="transparent")
         cluster.grid(row=0, column=1)
