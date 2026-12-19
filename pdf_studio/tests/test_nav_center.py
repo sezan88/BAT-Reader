@@ -20,6 +20,7 @@ class TestCenteredNavBar(unittest.TestCase):
         calls = defaultdict(list)
         cbs = defaultdict(lambda: (lambda *a, **kw: None))
         cbs["goto_page"] = lambda p: calls["goto_page"].append(p)
+        cbs["toggle_thumbs"] = lambda: calls["toggle_thumbs"].append(1)
         ts = ToolState()
         tb = Toolbar(root, ts, cbs)
         tb.pack(fill="x")
@@ -34,6 +35,11 @@ class TestCenteredNavBar(unittest.TestCase):
                     bar = tb.context_bar
                     cluster = tb._nav_cluster
                     stats = tb._nav_stats_btn
+                    thumbs = tb._nav_thumbs_btn
+                    prev_b = tb._nav_prev_btn
+                    entry_w = tb._nav_page_entry
+                    tot_l = tb._nav_total_lbl
+                    next_b = tb._nav_next_btn
 
                     bar_cx = bar.winfo_rootx() + bar.winfo_width() / 2.0
                     clu_cx = cluster.winfo_rootx() + cluster.winfo_width() / 2.0
@@ -42,11 +48,20 @@ class TestCenteredNavBar(unittest.TestCase):
                         2.0,
                         msg=f"width={width} tot={tot}: bar_cx={bar_cx}, clu_cx={clu_cx}",
                     )
+                    self.assertLessEqual(abs(thumbs.winfo_rootx() - bar.winfo_rootx()), 12)
                     bar_right = bar.winfo_rootx() + bar.winfo_width()
                     stats_right = stats.winfo_rootx() + stats.winfo_width()
                     self.assertLessEqual(abs(bar_right - stats_right), 12)
+                    self.assertLess(thumbs.winfo_rootx() + thumbs.winfo_width(), cluster.winfo_rootx())
                     clu_right = cluster.winfo_rootx() + cluster.winfo_width()
                     self.assertLess(clu_right, stats.winfo_rootx())
+
+                    gap_entry_lbl = tot_l.winfo_rootx() - (entry_w.winfo_rootx() + entry_w.winfo_width())
+                    gap_lbl_next = next_b.winfo_rootx() - (tot_l.winfo_rootx() + tot_l.winfo_width())
+                    gap_prev_entry = entry_w.winfo_rootx() - (prev_b.winfo_rootx() + prev_b.winfo_width())
+                    self.assertLessEqual(gap_entry_lbl, 10, msg=f"tot={tot} gap_entry_lbl={gap_entry_lbl}")
+                    self.assertLessEqual(gap_lbl_next, 10, msg=f"tot={tot} gap_lbl_next={gap_lbl_next}")
+                    self.assertLessEqual(abs(gap_prev_entry - gap_lbl_next), 4)
         # Tool switch height & in-place page update
             tb.set_document_state(True, page_num=0, page_count=128)
             root.update()
@@ -88,6 +103,8 @@ class TestCenteredNavBar(unittest.TestCase):
 
             # UI6 rule: disabled when tot == 0, enabled when tot > 0
             self.assertEqual(tb._nav_thumbs_btn.cget("state"), "normal")
+            tb._nav_thumbs_btn.invoke()
+            self.assertEqual(len(calls["toggle_thumbs"]), 1)
             tb.set_document_state(False, page_num=0, page_count=0)
             root.update()
             self.assertEqual(tb._nav_thumbs_btn.cget("state"), "disabled")

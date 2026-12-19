@@ -387,9 +387,25 @@ class Toolbar(ctk.CTkFrame):
 
         nav_bar = ctk.CTkFrame(c, fg_color="transparent")
         nav_bar.pack(fill="x", expand=True)
-        nav_bar.grid_columnconfigure(0, weight=1, uniform="nav_side")
+        nav_bar.grid_columnconfigure(0, weight=1, uniform="navside")
         nav_bar.grid_columnconfigure(1, weight=0)
-        nav_bar.grid_columnconfigure(2, weight=1, uniform="nav_side")
+        nav_bar.grid_columnconfigure(2, weight=1, uniform="navside")
+
+        thumbs_btn = ctk.CTkButton(
+            nav_bar,
+            text="",
+            image=get_icon("thumbs", 16, ICON_PRIMARY),
+            width=34,
+            height=24,
+            fg_color=COLORS["surface"],
+            hover_color=COLORS["btn_hover"],
+            font=font_body(),
+            state="normal" if tot > 0 else "disabled",
+            command=self.cb["toggle_thumbs"],
+        )
+        thumbs_btn.grid(row=0, column=0, sticky="w", padx=(4, 0), pady=4)
+        CTkTooltip(thumbs_btn, "Toggle Thumbnail Panel (Ctrl+B)")
+        self._nav_thumbs_btn = thumbs_btn
 
         cluster = ctk.CTkFrame(nav_bar, fg_color="transparent")
         cluster.grid(row=0, column=1)
@@ -407,8 +423,9 @@ class Toolbar(ctk.CTkFrame):
             state="normal" if tot > 0 else "disabled",
             command=self.cb["prev_page"],
         )
-        prev_btn.pack(side="left", padx=(4, 4), pady=4)
+        prev_btn.pack(side="left", padx=(0, 4), pady=4)
         CTkTooltip(prev_btn, "Previous Page")
+        self._nav_prev_btn = prev_btn
 
         page_entry = ctk.CTkEntry(
             cluster,
@@ -420,7 +437,7 @@ class Toolbar(ctk.CTkFrame):
             border_color=COLORS["border"],
         )
         page_entry.insert(0, str(cur + 1) if tot > 0 else "0")
-        page_entry.pack(side="left", padx=2, pady=4)
+        page_entry.pack(side="left", padx=0, pady=4)
 
         def go(_e=None) -> None:
             try:
@@ -435,12 +452,11 @@ class Toolbar(ctk.CTkFrame):
         self._nav_total_lbl = ctk.CTkLabel(
             cluster,
             text=f"/ {tot}",
-            width=64,
-            anchor="w",
+            width=0,
             font=font_body(),
             text_color=COLORS["text_secondary"],
         )
-        self._nav_total_lbl.pack(side="left", padx=(2, 6), pady=4)
+        self._nav_total_lbl.pack(side="left", padx=(4, 4), pady=4)
 
         next_btn = ctk.CTkButton(
             cluster,
@@ -454,28 +470,9 @@ class Toolbar(ctk.CTkFrame):
             state="normal" if tot > 0 else "disabled",
             command=self.cb["next_page"],
         )
-        next_btn.pack(side="left", padx=4, pady=4)
+        next_btn.pack(side="left", padx=(4, 0), pady=4)
         CTkTooltip(next_btn, "Next Page")
-
-        ctk.CTkFrame(cluster, width=1, height=22, fg_color=COLORS["divider"]).pack(
-            side="left", padx=8, pady=4
-        )
-
-        thumbs_btn = ctk.CTkButton(
-            cluster,
-            text="",
-            image=get_icon("thumbs", 16, ICON_PRIMARY),
-            width=34,
-            height=24,
-            fg_color=COLORS["surface"],
-            hover_color=COLORS["btn_hover"],
-            font=font_body(),
-            state="normal" if tot > 0 else "disabled",
-            command=self.cb["toggle_thumbs"],
-        )
-        thumbs_btn.pack(side="left", padx=(4, 4), pady=4)
-        CTkTooltip(thumbs_btn, "Toggle Thumbnail Panel (Ctrl+B)")
-        self._nav_thumbs_btn = thumbs_btn
+        self._nav_next_btn = next_btn
 
         stats_btn = ctk.CTkButton(
             nav_bar,
