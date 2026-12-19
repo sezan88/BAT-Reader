@@ -15,7 +15,7 @@ from ui.icons import ICON_PRIMARY, ICON_RESTING, get_icon
 from ui.themes import COLORS, CTkTooltip, font_body, font_label
 
 HIGHLIGHT_OPACITY_MIN = 0.10
-HIGHLIGHT_OPACITY_MAX = 0.80
+HIGHLIGHT_OPACITY_MAX = 1.00
 HIGHLIGHT_OPACITY_STEP = 0.05
 HIGHLIGHT_OPACITY_DEFAULT = 0.20
 
@@ -564,7 +564,7 @@ class Toolbar(ctk.CTkFrame):
             c,
             from_=int(HIGHLIGHT_OPACITY_MIN * 100),
             to=int(HIGHLIGHT_OPACITY_MAX * 100),
-            number_of_steps=14,
+            number_of_steps=18,
             width=130,
             command=on_op,
             button_color=COLORS["highlight"],

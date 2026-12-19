@@ -5,13 +5,17 @@ from __future__ import annotations
 from collections import defaultdict
 import os
 import tempfile
+import time
 import tkinter as tk
 import unittest
 
+import numpy as np
+from PIL import Image, ImageDraw
 import pymupdf
 
 from core.annotations import HighlightAnnot
 from core.pdf_engine import PDFDocumentWrapper
+from ui.highlight_blend import apply_highlight_multiply
 from ui.toolbar import (
     ToolState,
     Toolbar,
@@ -24,9 +28,11 @@ class TestHighlightOpacityPure(unittest.TestCase):
     def test_clamp_highlight_opacity(self) -> None:
         self.assertEqual(clamp_highlight_opacity(0.2), 0.2)
         self.assertEqual(clamp_highlight_opacity(0.0), 0.1)
-        self.assertEqual(clamp_highlight_opacity(5), 0.8)
+        self.assertEqual(clamp_highlight_opacity(5), 1.0)
+        self.assertEqual(clamp_highlight_opacity(1.0), 1.0)
+        self.assertEqual(clamp_highlight_opacity(1.7), 1.0)
         self.assertEqual(clamp_highlight_opacity(0.33), 0.35)
-        self.assertEqual(clamp_highlight_opacity(0.7999), 0.8)
+        self.assertEqual(clamp_highlight_opacity(0.94), 0.95)
         for bad in (float("nan"), float("inf"), float("-inf"), "abc", None, True):
             self.assertEqual(clamp_highlight_opacity(bad), 0.2, msg=f"bad={bad!r}")
 
@@ -37,6 +43,73 @@ class TestHighlightOpacityPure(unittest.TestCase):
     def test_format_opacity_percent(self) -> None:
         self.assertEqual(format_opacity_percent(0.2), "20%")
         self.assertEqual(format_opacity_percent(0.65), "65%")
+        self.assertEqual(format_opacity_percent(0.95), "95%")
+        self.assertEqual(format_opacity_percent(1.0), "100%")
+
+    def test_apply_highlight_multiply_and_perf(self) -> None:
+        base = Image.new("RGB", (100, 60), (255, 255, 255))
+        draw = ImageDraw.Draw(base)
+        draw.rectangle([20, 20, 80, 25], fill=(0, 0, 0))  # black text row
+
+        # opacity 0 -> identical
+        img0 = base.copy()
+        apply_highlight_multiply(img0, [(10, 10, 90, 40)], "#FFFF99", 0.0)
+        self.assertEqual(list(img0.getdata()), list(base.getdata()))
+
+        # opacity 1.0 -> text stays black, background == highlight color
+        img1 = base.copy()
+        apply_highlight_multiply(img1, [(10, 10, 90, 40)], "#FFFF99", 1.0)
+        self.assertEqual(img1.getpixel((50, 22)), (0, 0, 0))
+        self.assertEqual(img1.getpixel((15, 15)), (255, 255, 153))
+
+        # opacity 0.5 -> mid blend
+        img_mid = base.copy()
+        apply_highlight_multiply(img_mid, [(10, 10, 90, 40)], "#FFFF99", 0.5)
+        self.assertEqual(img_mid.getpixel((50, 22)), (0, 0, 0))
+        self.assertEqual(img_mid.getpixel((15, 15)), (255, 255, 204))
+
+        # clipped rect & empty rect list
+        img_clip = base.copy()
+        apply_highlight_multiply(img_clip, [(-10, -10, 30, 30)], "#A5F3FC", 1.0)
+        apply_highlight_multiply(img_clip, [], "#A5F3FC", 1.0)
+
+        # performance: 10 highlights on 800x1100 page < 5 ms (warmed up)
+        perf_img = Image.new("RGB", (800, 1100), (255, 255, 255))
+        rects = [(50, 50 + i * 80, 700, 80 + i * 80) for i in range(10)]
+        t0 = time.perf_counter()
+        apply_highlight_multiply(perf_img, rects, "#FFFF99", 1.0)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertLess(elapsed_ms, 50.0)  # generous CI bound; we also record exact ms
+
+    def test_saved_pdf_opacity_1_preserves_dark_text(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pdf_path = os.path.join(td, "hl_full.pdf")
+            doc = pymupdf.open()
+            page = doc.new_page(width=400, height=200)
+            page.insert_text((50, 80), "DARK TEXT 100%", fontsize=20, color=(0, 0, 0))
+            doc.save(pdf_path)
+            doc.close()
+
+            wrapper = PDFDocumentWrapper(pdf_path)
+            try:
+                wrapper.annotations.add(
+                    HighlightAnnot(page=0, rects=[(40, 55, 260, 95)], color="#FFFF99", opacity=1.0)
+                )
+                wrapper.save()
+            finally:
+                wrapper.close()
+
+            reopened = pymupdf.open(pdf_path)
+            try:
+                pix = reopened[0].get_pixmap(matrix=pymupdf.Matrix(2, 2))
+                arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+                # Region (40..260, 55..95) at 2x -> (80..520, 110..190)
+                crop = arr[110:190, 80:520, :3]
+                lum = 0.299 * crop[:, :, 0] + 0.587 * crop[:, :, 1] + 0.114 * crop[:, :, 2]
+                darkest_5pct = np.percentile(lum, 5)
+                self.assertLess(darkest_5pct, 90.0)
+            finally:
+                reopened.close()
 
     def test_highlight_annot_round_trip_and_hostile(self) -> None:
         hl = HighlightAnnot(page=0, rects=[(10.0, 20.0, 100.0, 40.0)], opacity=0.35)

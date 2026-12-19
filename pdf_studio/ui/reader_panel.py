@@ -27,6 +27,7 @@ from core.annotations import (
 )
 from core.pdf_engine import DocumentClosedError, PDFDocumentWrapper
 from ui.themes import COLORS, font_body, font_label, resolve_tool_cursor
+from ui.highlight_blend import apply_highlight_multiply
 from ui.toolbar import ToolState, clamp_highlight_opacity
 
 logger = logging.getLogger("pdf_studio.reader_panel")
@@ -937,10 +938,28 @@ class ReaderPanel(ctk.CTkFrame):
 
             key = (pno, zoom_pct, self.reading_mode)
             entry = self._page_photos.get(key)
+            annots = self.doc.annotations.get_page_annotations(pno)
+            use_multiply = self.reading_mode in ("light", "sepia") and entry is not None and any(
+                isinstance(a, HighlightAnnot) for a in annots
+            )
+
             if entry is not None:
                 self._page_photos.move_to_end(key)
                 self._drawn_rendered.add(pno)
-                self.canvas.create_image(ox, oy, anchor="nw", image=entry[1], tags=("page", f"p_{pno}"))
+                if use_multiply:
+                    page_copy = entry[0].copy()
+                    for item in annots:
+                        if isinstance(item, HighlightAnnot):
+                            rects_px = [
+                                (r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom)
+                                for r in item.rects
+                            ]
+                            apply_highlight_multiply(page_copy, rects_px, item.color, item.opacity)
+                    hl_tk = ImageTk.PhotoImage(page_copy)
+                    self._preview_photos.append(hl_tk)
+                    self.canvas.create_image(ox, oy, anchor="nw", image=hl_tk, tags=("page", f"p_{pno}"))
+                else:
+                    self.canvas.create_image(ox, oy, anchor="nw", image=entry[1], tags=("page", f"p_{pno}"))
             else:
                 preview_pil = None
                 if pno in fast_pages:
@@ -973,12 +992,11 @@ class ReaderPanel(ctk.CTkFrame):
             )
 
             # Build RGBA overlay only if this page actually has alpha-blended items
-            annots = self.doc.annotations.get_page_annotations(pno)
             has_search = any(m_pno == pno for m_pno, _ in self._search_matches)
             has_sel = self._selected_word_page == pno and bool(self._selected_word_rects)
             has_tts = self._tts_page == pno and bool(self._tts_rects)
             has_alpha_annot = any(
-                isinstance(a, HighlightAnnot)
+                (isinstance(a, HighlightAnnot) and not use_multiply)
                 or (isinstance(a, ShapeAnnot) and a.fill_color and a.fill_opacity > 0.01 and a.shape_type in ("rect", "ellipse"))
                 for a in annots
             )
@@ -1012,7 +1030,7 @@ class ReaderPanel(ctk.CTkFrame):
                         )
 
                 for item in annots:
-                    if isinstance(item, HighlightAnnot):
+                    if isinstance(item, HighlightAnnot) and not use_multiply:
                         rgba = hex_to_rgba_int(item.color, item.opacity)
                         for r in item.rects:
                             odraw.rectangle(
