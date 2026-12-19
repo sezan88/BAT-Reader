@@ -123,48 +123,12 @@ class ReaderPanel(ctk.CTkFrame):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        # 1. Collapsible Search Bar (hidden by default)
-        self.search_bar = ctk.CTkFrame(
-            self, fg_color=COLORS["panel"], height=38, corner_radius=0
-        )
-        self.search_entry = ctk.CTkEntry(
-            self.search_bar,
-            placeholder_text="Search in PDF...",
-            width=240,
-            height=26,
-            font=font_body(),
-            fg_color=COLORS["surface"],
-            border_color=COLORS["border"],
-        )
-        self.search_entry.pack(side="left", padx=(10, 6), pady=6)
-        self.search_entry.bind("<KeyRelease>", lambda _e: self._run_search())
-        self.search_entry.bind("<Return>", lambda _e: self.next_search_match())
-        self.search_entry.bind("<Shift-Return>", lambda _e: self.prev_search_match())
-        self.search_entry.bind("<Escape>", lambda _e: self.hide_search())
+        self._search_open: bool = False
+        self._last_search_query: Optional[str] = None
+        if not hasattr(self, "search_host"):
+            self.search_host: Any = None
 
-        self.search_count_lbl = ctk.CTkLabel(
-            self.search_bar,
-            text="0 of 0",
-            width=72,
-            font=font_body(),
-            text_color=COLORS["text_secondary"],
-        )
-        self.search_count_lbl.pack(side="left", padx=4)
-
-        ctk.CTkButton(
-            self.search_bar, text="▲", width=28, height=24, fg_color=COLORS["surface"],
-            command=self.prev_search_match,
-        ).pack(side="left", padx=2)
-        ctk.CTkButton(
-            self.search_bar, text="▼", width=28, height=24, fg_color=COLORS["surface"],
-            command=self.next_search_match,
-        ).pack(side="left", padx=2)
-        ctk.CTkButton(
-            self.search_bar, text="✕", width=28, height=24, fg_color="transparent",
-            hover_color=COLORS["btn_hover"], command=self.hide_search,
-        ).pack(side="right", padx=8)
-
-        # 2. Canvas + Scrollbars Container
+        # Canvas + Scrollbars Container
         self.canvas_wrap = ctk.CTkFrame(self, fg_color=COLORS["bg"], corner_radius=0)
         self.canvas_wrap.pack(fill="both", expand=True)
         self.canvas_wrap.grid_rowconfigure(0, weight=1)
@@ -1948,28 +1912,44 @@ class ReaderPanel(ctk.CTkFrame):
     # ------------------------------------------------------------------
     # Search Inside PDF (Ctrl+F)
     # ------------------------------------------------------------------
+    def _set_search_count(self, text: str) -> None:
+        if self.search_host is not None and hasattr(self.search_host, "set_search_count_text"):
+            self.search_host.set_search_count_text(text)
+
     def search_visible(self) -> bool:
-        return bool(self.search_bar.winfo_ismapped())
+        return bool(self._search_open)
 
     def show_search(self) -> None:
-        self.search_bar.pack(fill="x", before=self.canvas_wrap)
-        self.search_entry.focus_set()
-        self.search_entry.select_range(0, "end")
+        self._search_open = True
+        if self.search_host is not None and hasattr(self.search_host, "show_search_ui"):
+            self.search_host.show_search_ui()
+        if self.search_host is not None and hasattr(self.search_host, "focus_search_entry"):
+            self.search_host.focus_search_entry(select_all=True)
 
     def hide_search(self) -> None:
-        self.search_bar.pack_forget()
+        self._search_open = False
+        self._last_search_query = None
         self._search_matches.clear()
         self._search_index = -1
+        if self.search_host is not None and hasattr(self.search_host, "hide_search_ui"):
+            self.search_host.hide_search_ui()
         self.redraw_canvas()
 
-    def _run_search(self) -> None:
+    def set_search_query(self, text: str) -> None:
+        q = text.strip()
+        if q == self._last_search_query:
+            return
+        self._last_search_query = q
+        self._run_search(q)
+
+    def _run_search(self, query: Optional[str] = None) -> None:
         if self.doc is None:
             return
-        q = self.search_entry.get().strip()
+        q = (query if query is not None else (self._last_search_query or "")).strip()
         if not q:
             self._search_matches.clear()
             self._search_index = -1
-            self.search_count_lbl.configure(text="0 of 0")
+            self._set_search_count("0 of 0")
             self.redraw_canvas()
             return
         self._search_matches = self.doc.search_text(q)
@@ -1978,7 +1958,7 @@ class ReaderPanel(ctk.CTkFrame):
             self._jump_to_search_match()
         else:
             self._search_index = -1
-            self.search_count_lbl.configure(text="0 of 0")
+            self._set_search_count("0 of 0")
             self.redraw_canvas()
 
     def next_search_match(self) -> None:
@@ -1993,9 +1973,12 @@ class ReaderPanel(ctk.CTkFrame):
         self._search_index = (self._search_index - 1) % len(self._search_matches)
         self._jump_to_search_match()
 
+    search_next = next_search_match
+    search_prev = prev_search_match
+
     def _jump_to_search_match(self) -> None:
         total = len(self._search_matches)
-        self.search_count_lbl.configure(text=f"{self._search_index + 1} of {total}")
+        self._set_search_count(f"{self._search_index + 1} of {total}")
         page_num, rect = self._search_matches[self._search_index]
         self.goto_page(page_num, y_pdf_offset=rect[1])
 

@@ -1089,7 +1089,39 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
     def open_search(self) -> None:
         if self.active_doc:
+            if self._focus_mode:
+                self.toggle_focus_mode()
+                self.set_status_message("Exited focus mode to search")
+            self._wire_search_host()
             self.split_view.active_panel.show_search()
+
+    def _wire_search_host(self) -> None:
+        app = self
+
+        class _SearchAdapter:
+            def set_query(self, q: str) -> None:
+                app.split_view.active_panel.set_search_query(q)
+
+            def next(self) -> None:
+                app.split_view.active_panel.search_next()
+
+            def prev(self) -> None:
+                app.split_view.active_panel.search_prev()
+
+            def hide(self) -> None:
+                app.split_view.active_panel.hide_search()
+
+            def focus_canvas(self) -> None:
+                try:
+                    app.split_view.active_panel.canvas.focus_set()
+                except Exception:
+                    pass
+
+        self.toolbar._search_host = _SearchAdapter()
+        for attr in ("left_panel", "right_panel"):
+            p = getattr(self.split_view, attr, None)
+            if p is not None:
+                p.search_host = self.toolbar
 
     def _on_ctrl_c(self, _event=None) -> None:
         if self.split_view.active_panel.copy_selected_text():
