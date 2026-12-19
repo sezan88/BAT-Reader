@@ -2,15 +2,42 @@
 
 from __future__ import annotations
 
+import math
 import tkinter as tk
 from tkinter import colorchooser
 from typing import Any, Callable, Dict, List, Optional
 
 import customtkinter as ctk
+from PIL import Image, ImageDraw
 
-from core.annotations import FONT_FAMILIES, HIGHLIGHT_COLORS
+from core.annotations import FONT_FAMILIES, HIGHLIGHT_COLORS, hex_to_rgba_int
 from ui.icons import ICON_PRIMARY, ICON_RESTING, get_icon
 from ui.themes import COLORS, CTkTooltip, font_body, font_label
+
+HIGHLIGHT_OPACITY_MIN = 0.10
+HIGHLIGHT_OPACITY_MAX = 0.80
+HIGHLIGHT_OPACITY_STEP = 0.05
+HIGHLIGHT_OPACITY_DEFAULT = 0.20
+
+
+def clamp_highlight_opacity(value: Any) -> float:
+    """Clamp highlight opacity to [0.10, 0.80] in 0.05 steps; non-finite -> 0.20."""
+    if isinstance(value, bool):
+        return HIGHLIGHT_OPACITY_DEFAULT
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return HIGHLIGHT_OPACITY_DEFAULT
+    if not math.isfinite(num):
+        return HIGHLIGHT_OPACITY_DEFAULT
+    clamped = max(HIGHLIGHT_OPACITY_MIN, min(HIGHLIGHT_OPACITY_MAX, num))
+    stepped = round(clamped / HIGHLIGHT_OPACITY_STEP) * HIGHLIGHT_OPACITY_STEP
+    return round(max(HIGHLIGHT_OPACITY_MIN, min(HIGHLIGHT_OPACITY_MAX, stepped)), 2)
+
+
+def format_opacity_percent(opacity: float) -> str:
+    """Format an opacity float (e.g. 0.20) as a percentage string ('20%')."""
+    return f"{int(round(clamp_highlight_opacity(opacity) * 100))}%"
 
 
 class ToolState:
@@ -19,6 +46,7 @@ class ToolState:
     def __init__(self, default_font: str = "Inter", default_font_size: int = 13) -> None:
         self.active_tool: str = "arrow"  # arrow, select, highlighter, pen, eraser, text, image, sticky, shape
         self.highlight_color: str = "#FFFF99"
+        self.highlight_opacity: float = HIGHLIGHT_OPACITY_DEFAULT
         self.pen_color: str = "#e94560"
         self.pen_width: int = 3
         self.eraser_size: int = 12
@@ -154,7 +182,7 @@ class Toolbar(ctk.CTkFrame):
         tools = [
             ("🖱", "Default Pointer / Pan", "arrow", 32),
             ("I", "Select & Copy Text", "select", 30),
-            ("🖍", "Highlighter (5 colors, 20% opacity)", "highlighter", 34),
+            ("🖍", "Highlighter (5 colors, adjustable opacity)", "highlighter", 34),
             ("✒", "Freehand Smooth Pen", "pen", 32),
             ("⌫", "Eraser (Click/drag to remove annotations)", "eraser", 32),
             ("T", "Add Side Text Box", "text", 30),
@@ -446,17 +474,17 @@ class Toolbar(ctk.CTkFrame):
     def _build_highlighter_options(self, c: tk.Widget) -> None:
         ctk.CTkLabel(
             c,
-            text="Highlight Color (20% opacity):",
+            text="Highlight Color:",
             font=font_body(),
             text_color=COLORS["text_secondary"],
-        ).pack(side="left", padx=(8, 8))
+        ).pack(side="left", padx=(8, 6))
 
         for name, hex_c in HIGHLIGHT_COLORS.items():
             selected = hex_c == self.tool_state.highlight_color
             btn = ctk.CTkButton(
                 c,
                 text="✓" if selected else "",
-                width=28,
+                width=26,
                 height=24,
                 fg_color=hex_c,
                 hover_color=hex_c,
@@ -465,8 +493,70 @@ class Toolbar(ctk.CTkFrame):
                 border_color=COLORS["highlight"] if selected else COLORS["border"],
                 command=lambda col=hex_c: self._set_highlight_color(col),
             )
-            btn.pack(side="left", padx=4, pady=4)
+            btn.pack(side="left", padx=3, pady=4)
             CTkTooltip(btn, name)
+
+        ctk.CTkFrame(c, width=1, height=22, fg_color=COLORS["border"]).pack(
+            side="left", padx=8, pady=4
+        )
+
+        ctk.CTkLabel(
+            c,
+            text="Opacity",
+            font=font_body(),
+            text_color=COLORS["text_secondary"],
+        ).pack(side="left", padx=(0, 6))
+
+        preview_lbl = ctk.CTkLabel(c, text="", width=28, height=16)
+        preview_lbl.pack(side="left", padx=(0, 6))
+
+        def _update_preview(opacity: float) -> None:
+            w, h = 28, 16
+            base = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+            bdraw = ImageDraw.Draw(base)
+            bdraw.rectangle([w // 2, 0, w, h], fill=(30, 30, 46, 255))
+            overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            odraw = ImageDraw.Draw(overlay)
+            odraw.rectangle([0, 0, w, h], fill=hex_to_rgba_int(self.tool_state.highlight_color, opacity))
+            comp = Image.alpha_composite(base, overlay)
+            ctk_img = ctk.CTkImage(light_image=comp, dark_image=comp, size=(w, h))
+            preview_lbl.configure(image=ctk_img)
+            preview_lbl._preview_img = ctk_img  # keep reference
+
+        cur_op = clamp_highlight_opacity(self.tool_state.highlight_opacity)
+        self.tool_state.highlight_opacity = cur_op
+        _update_preview(cur_op)
+
+        op_lbl = ctk.CTkLabel(
+            c,
+            text=format_opacity_percent(cur_op),
+            width=36,
+            font=font_body(),
+        )
+
+        def on_op(v: float) -> None:
+            new_op = clamp_highlight_opacity(v / 100.0)
+            self.tool_state.highlight_opacity = new_op
+            op_lbl.configure(text=format_opacity_percent(new_op))
+            _update_preview(new_op)
+
+        op_slider = ctk.CTkSlider(
+            c,
+            from_=int(HIGHLIGHT_OPACITY_MIN * 100),
+            to=int(HIGHLIGHT_OPACITY_MAX * 100),
+            number_of_steps=14,
+            width=130,
+            command=on_op,
+            button_color=COLORS["highlight"],
+            progress_color=COLORS["accent"],
+        )
+        op_slider.set(int(round(cur_op * 100)))
+        op_slider.pack(side="left", padx=4)
+        CTkTooltip(op_slider, "Highlighter opacity")
+        op_lbl.pack(side="left", padx=2)
+
+        self._hl_opacity_slider = op_slider
+        self._hl_opacity_label = op_lbl
 
     def _set_highlight_color(self, hex_c: str) -> None:
         self.tool_state.highlight_color = hex_c

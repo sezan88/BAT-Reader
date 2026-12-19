@@ -27,7 +27,7 @@ from core.annotations import (
 )
 from core.pdf_engine import DocumentClosedError, PDFDocumentWrapper
 from ui.themes import COLORS, font_body, font_label, resolve_tool_cursor
-from ui.toolbar import ToolState
+from ui.toolbar import ToolState, clamp_highlight_opacity
 
 logger = logging.getLogger("pdf_studio.reader_panel")
 
@@ -1392,8 +1392,17 @@ class ReaderPanel(ctk.CTkFrame):
             if self._temp_canvas_item:
                 self.canvas.delete(self._temp_canvas_item)
             sx, sy = self._drag_start_canvas
+            op = clamp_highlight_opacity(self.tool_state.highlight_opacity)
+            stipple = (
+                "gray12" if op <= 0.18
+                else "gray25" if op <= 0.37
+                else "gray50" if op <= 0.62
+                else "gray75"
+            )
             self._temp_canvas_item = self.canvas.create_rectangle(
                 sx, sy, cx, cy,
+                fill=self.tool_state.highlight_color,
+                stipple=stipple,
                 outline=self.tool_state.highlight_color,
                 width=2,
                 dash=(3, 2),
@@ -1479,7 +1488,7 @@ class ReaderPanel(ctk.CTkFrame):
                     page=pno,
                     rects=[(min(sx, px), min(sy, py), max(sx, px), max(sy, py))],
                     color=self.tool_state.highlight_color,
-                    opacity=0.20,
+                    opacity=clamp_highlight_opacity(self.tool_state.highlight_opacity),
                 )
                 self.doc.annotations.add(hl)
                 self.doc.push_undo_state()

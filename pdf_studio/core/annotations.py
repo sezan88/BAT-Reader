@@ -169,12 +169,24 @@ class HighlightAnnot:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "HighlightAnnot":
+        raw_op = data.get("opacity", 0.20)
+        if isinstance(raw_op, bool):
+            op = 0.20
+        else:
+            try:
+                op = float(raw_op)
+                if not math.isfinite(op):
+                    op = 0.20
+                else:
+                    op = max(0.05, min(1.0, op))
+            except (TypeError, ValueError):
+                op = 0.20
         return cls(
             id=data.get("id", _new_id()),
             page=int(data["page"]),
             rects=[tuple(map(float, r)) for r in data.get("rects", [])],
             color=str(data.get("color", "#FFFF99")),
-            opacity=float(data.get("opacity", 0.20)),
+            opacity=op,
         )
 
 
