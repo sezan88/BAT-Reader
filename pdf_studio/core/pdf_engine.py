@@ -40,6 +40,10 @@ MAX_PAGE_CACHE = 5  # Current +- 2 pages
 class PDFStudioError(Exception):
     """User-friendly error raised on PDF I/O or corruption issues."""
 
+    def __init__(self, message: str = "", recovery_path: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.recovery_path = recovery_path
+
 
 class DocumentClosedError(PDFStudioError):
     """Raised when accessing a closed PDFDocumentWrapper."""
@@ -557,7 +561,12 @@ class PDFDocumentWrapper:
     # ------------------------------------------------------------------
     # Save with embedded + native PDF annotations & backup
     # ------------------------------------------------------------------
-    def save(self, output_path: Optional[str] = None, create_backup: bool = False) -> str:
+    def save(
+        self,
+        output_path: Optional[str] = None,
+        create_backup: bool = False,
+        keep_recovery: bool = True,
+    ) -> str:
         """Write document + all annotations to output_path (or current file_path)."""
         target = os.path.abspath(output_path or self.file_path)
 
@@ -578,6 +587,8 @@ class PDFDocumentWrapper:
                 os.makedirs(target_dir, exist_ok=True)
                 fd, tmp_path = tempfile.mkstemp(suffix=".pdf", dir=target_dir)
                 os.close(fd)
+                tmp_verified = False
+                retain_tmp = False
                 try:
                     out_doc.save(tmp_path, garbage=4, deflate=True)
                     out_doc.close()
@@ -588,6 +599,7 @@ class PDFDocumentWrapper:
                             raise PDFStudioError("Saved PDF verification failed: 0 pages.")
                     finally:
                         verify_doc.close()
+                    tmp_verified = True
 
                     live_bytes: Optional[bytes] = None
                     if target == self.file_path:
@@ -624,8 +636,27 @@ class PDFDocumentWrapper:
                                 self._doc = pymupdf.open("pdf", live_bytes)
                             self._strip_studio_from_live_doc()
                     if not replaced:
-                        raise PermissionError(
-                            f"Could not overwrite the PDF ({last_exc}). Your edits are saved in: {tmp_path}"
+                        if tmp_verified and keep_recovery and os.path.exists(tmp_path):
+                            stem, _ext = os.path.splitext(target)
+                            rec_path = tmp_path
+                            for idx in range(1, 1000):
+                                suffix = ".recovered.pdf" if idx == 1 else f".recovered-{idx}.pdf"
+                                candidate = stem + suffix
+                                if not os.path.exists(candidate):
+                                    try:
+                                        os.replace(tmp_path, candidate)
+                                        rec_path = candidate
+                                    except OSError:
+                                        rec_path = tmp_path
+                                    break
+                            retain_tmp = True
+                            raise PDFStudioError(
+                                f"Could not replace '{os.path.basename(target)}': {last_exc}. "
+                                f"Your edits were saved to a recovery copy: {rec_path}",
+                                recovery_path=rec_path,
+                            ) from last_exc
+                        raise PDFStudioError(
+                            f"Could not replace '{os.path.basename(target)}': {last_exc}."
                         ) from last_exc
 
                     if target != self.file_path:
@@ -639,7 +670,7 @@ class PDFDocumentWrapper:
                         except Exception:
                             pass
                 except Exception:
-                    if os.path.exists(tmp_path):
+                    if not retain_tmp and os.path.exists(tmp_path):
                         os.remove(tmp_path)
                     raise
             finally:

@@ -812,7 +812,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def _save_doc_silent(self, doc: PDFDocumentWrapper) -> None:
         """Auto-save without status bar message spam."""
         try:
-            doc.save()
+            doc.save(keep_recovery=False)
             doc.invalidate_cache()
             logger.info("Auto-saved: %s", doc.file_name)
         except Exception as exc:
