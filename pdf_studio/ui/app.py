@@ -119,7 +119,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._secondary_docs: List[PDFDocumentWrapper] = []
 
         self._focus_mode: bool = False
-        self._presentation_win: Optional[PresentationWindow] = None
         self._pomodoro_popup: Optional[PomodoroPopup] = None
         self._sync_status_text: str = (
             "Connected" if self.cloud_sync.is_connected() else "Not Connected"
@@ -242,7 +241,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             "cycle_mode": self.cycle_reading_mode,
             "toggle_split": self.toggle_split_view,
             "focus_mode": self.toggle_focus_mode,
-            "present_mode": self.enter_presentation_mode,
             "tool_changed": self._on_tool_changed,
             "insert_image": self.insert_image_dialog,
             "screenshot": self.take_screenshot_to_pdf,
@@ -402,7 +400,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.bind("<Control-Y>", lambda _e: self.redo_action())
         self.bind("<Control-c>", self._on_ctrl_c)
         self.bind("<Control-C>", self._on_ctrl_c)
-        self.bind("<F5>", lambda _e: self.enter_presentation_mode())
         self.bind("<F11>", lambda _e: self.toggle_focus_mode())
         self.bind("<Escape>", self._on_escape)
 
@@ -1128,9 +1125,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.set_status_message("Selected text copied to clipboard.")
 
     def _on_escape(self, _event=None) -> None:
-        if self._presentation_win is not None and self._presentation_win.winfo_exists():
-            self._presentation_win.close()
-            return
         if self._focus_mode:
             self.toggle_focus_mode()
             return
@@ -1142,7 +1136,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             panel._close_inline_editor(commit=True)
 
     # ------------------------------------------------------------------
-    # Focus Mode (F11) & Presentation Mode (F5)
+    # Focus Mode (F11)
     # ------------------------------------------------------------------
     def toggle_focus_mode(self) -> None:
         if self.active_doc is None and not self._focus_mode:
@@ -1214,25 +1208,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             fade_to(1.0, lambda: None)
 
         fade_to(0.25, apply_layout)
-
-    def enter_presentation_mode(self) -> None:
-        doc = self.active_doc
-        if doc is None:
-            return
-        if self._presentation_win is not None and self._presentation_win.winfo_exists():
-            return
-        self._presentation_win = PresentationWindow(
-            self,
-            doc=doc,
-            start_page=self.split_view.active_panel.current_page,
-            reading_mode=self.reading_mode,
-            on_close=self._on_presentation_closed,
-        )
-
-    def _on_presentation_closed(self, last_page: int) -> None:
-        self._presentation_win = None
-        if self.active_doc:
-            self.split_view.active_panel.goto_page(last_page)
 
     # ------------------------------------------------------------------
     # Image Insert, Screenshot, TTS, Translate, AI, Cloud Sync
@@ -1591,94 +1566,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._secondary_docs.clear()
         self.storage.close()
         self.destroy()
-
-
-# ======================================================================
-# Presentation Mode Window (Feature 5)
-# ======================================================================
-class PresentationWindow(ctk.CTkToplevel):
-    """Fullscreen one-page-at-a-time presentation mode with auto-fading page badge."""
-
-    def __init__(
-        self,
-        master: PDFStudioApp,
-        doc: PDFDocumentWrapper,
-        start_page: int,
-        reading_mode: str,
-        on_close: Callable[[int], None],
-    ) -> None:
-        super().__init__(master)
-        self.doc = doc
-        self.page = start_page
-        self.reading_mode = reading_mode
-        self.on_close = on_close
-        self._photo: Optional[ImageTk.PhotoImage] = None
-        self._overlay_id: Optional[int] = None
-        self._fade_after: Optional[str] = None
-
-        self.configure(fg_color="#000000")
-        self.attributes("-fullscreen", True)
-        self.attributes("-topmost", True)
-        self.focus_force()
-
-        self.canvas = tk.Canvas(self, bg="#000000", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True)
-
-        self.bind("<Escape>", lambda _e: self.close())
-        self.bind("<Right>", lambda _e: self._next())
-        self.bind("<Down>", lambda _e: self._next())
-        self.bind("<space>", lambda _e: self._next())
-        self.bind("<Left>", lambda _e: self._prev())
-        self.bind("<Up>", lambda _e: self._prev())
-        self.canvas.bind("<Button-1>", lambda _e: self._next())
-        self.canvas.bind("<Button-3>", lambda _e: self._prev())
-        self.after(150, self._render)
-
-    def _next(self) -> None:
-        if self.page < self.doc.page_count - 1:
-            self.page += 1
-            self._render()
-
-    def _prev(self) -> None:
-        if self.page > 0:
-            self.page -= 1
-            self._render()
-
-    def _render(self) -> None:
-        sw = max(100, self.winfo_screenwidth())
-        sh = max(100, self.winfo_screenheight())
-        pw, ph = self.doc.get_page_size(self.page)
-        fit_zoom = min((sw - 20) / max(1.0, pw), (sh - 20) / max(1.0, ph))
-        img = self.doc.render_page_with_annotations(self.page, zoom=fit_zoom, reading_mode=self.reading_mode)
-        self._photo = ImageTk.PhotoImage(img)
-        self.canvas.delete("all")
-        self.canvas.create_image(sw // 2, sh // 2, image=self._photo)
-
-        # Page number overlay (fades out after 2 seconds)
-        if self._fade_after:
-            try:
-                self.after_cancel(self._fade_after)
-            except Exception:
-                pass
-        box_bg = self.canvas.create_rectangle(
-            sw // 2 - 74, sh - 54, sw // 2 + 74, sh - 20,
-            fill="#16213e", outline="#e94560", width=1, tags="badge",
-        )
-        _ = box_bg
-        self.canvas.create_text(
-            sw // 2,
-            sh - 37,
-            text=f"Page {self.page + 1} / {self.doc.page_count}",
-            fill="#eaeaea",
-            font=("Segoe UI", 12, "bold"),
-            tags="badge",
-        )
-        self._fade_after = self.after(2000, lambda: self.canvas.delete("badge"))
-
-    def close(self) -> None:
-        last = self.page
-        self.destroy()
-        self.on_close(last)
 
 
 # ======================================================================

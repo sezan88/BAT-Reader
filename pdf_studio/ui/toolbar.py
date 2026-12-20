@@ -126,7 +126,7 @@ class Toolbar(ctk.CTkFrame):
         _ICON_MAP = {
             "open": "open", "save": "save", "undo": "undo", "redo": "redo",
             "search": "search", "zoom_out": "zoom_out", "zoom_in": "zoom_in",
-            "split_view": "split", "focus": "focus", "present": "present",
+            "split_view": "split", "focus": "focus",
             "settings": "settings", "pointer": "pointer", "arrow": "pointer", "select": "select",
             "highlighter": "highlighter", "pen": "pen", "eraser": "eraser",
             "text": "text", "image": "image", "sticky": "sticky", "shape": "shape",
@@ -185,7 +185,6 @@ class Toolbar(ctk.CTkFrame):
         self.mode_btn.configure(image=get_icon("mode_dark", 16), compound="left")
         self._make_btn(p, "◫ Split", "Toggle Split View", self.cb["toggle_split"], width=56, key="split_view")
         self._make_btn(p, "⛶", "Focus / Distraction-Free Mode (F11)", self.cb["focus_mode"], key="focus")
-        self._make_btn(p, "▶ Present", "Presentation Mode (F5)", self.cb["present_mode"], width=72, key="present")
         self._add_divider(p)
 
         # Annotation Tools
@@ -316,7 +315,6 @@ class Toolbar(ctk.CTkFrame):
                 "zoom_in",
                 "split_view",
                 "focus",
-                "present",
                 "screenshot",
                 "tts",
                 "translate",

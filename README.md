@@ -4,7 +4,7 @@ A full-featured, dark-mode-first desktop PDF reader and editor built with Python
 
 ## Features
 
-- **Reading Modes:** Smart hue-preserving Dark Mode (`#1e1e2e`), warm Sepia (`#f4ecd8`), and Light Mode, plus Focus (`F11`) and Presentation (`F5`) modes.
+- **Reading Modes:** Smart hue-preserving Dark Mode (`#1e1e2e`), warm Sepia (`#f4ecd8`), and Light Mode, plus Focus (`F11`) mode.
 - **Navigation & Views:** Multi-tab workspace, drag-and-drop file opening, collapsible page thumbnails with drag-to-reorder & multi-select delete, Split View with page-flip animation, smooth zoom (`50%–400%`), and `Ctrl+F` search.
 - **Annotations & Editing:** 5-color highlighter (`40%` opacity), smooth Bezier freehand pen, eraser, styled text boxes, proportional resizable image insertion, collapsible sticky notes, shapes (rectangle, ellipse, arrow, line), and round-trip save with `.bak` backups and undo/redo.
 - **PDF Tools:** Merge PDFs, split multi-range PDFs, extract pages, duplicate pages, and export pages as PNG/JPG (72/150/300 DPI).

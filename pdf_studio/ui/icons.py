@@ -21,7 +21,6 @@ ICON_COLORS: Dict[str, str] = {
     "zoom_in": "#81d4fa",
     "split": "#b39ddb",
     "focus": "#b39ddb",
-    "present": "#b39ddb",
     "settings": "#b0bec5",
     "pointer": "#e8eaf2",
     "select": "#90caf9",
@@ -97,8 +96,6 @@ def _draw_icon_pil(name: str, size: int, fg_hex: str) -> Image.Image:
         for sx, sy, dx, dy in [(p, p, 1, 1), (q, p, -1, 1), (p, q, 1, -1), (q, q, -1, -1)]:
             d.line([(sx, sy), (sx + dx * l, sy)], fill=col, width=w)
             d.line([(sx, sy), (sx, sy + dy * l)], fill=col, width=w)
-    elif name == "present":
-        d.polygon([(p + s * 0.1, p), (q - s * 0.04, cy), (p + s * 0.1, q)], outline=col, width=w)
     elif name == "settings":
         d.ellipse([cx - s * 0.14, cy - s * 0.14, cx + s * 0.14, cy + s * 0.14], outline=col, width=w)
         d.ellipse([p + s * 0.06, p + s * 0.06, q - s * 0.06, q - s * 0.06], outline=col, width=w)
