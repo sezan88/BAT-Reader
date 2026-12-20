@@ -34,7 +34,8 @@ from core.annotations import (
 logger = logging.getLogger("pdf_studio.pdf_engine")
 
 EMBEDDED_ANNOT_NAME = "pdf_studio_annotations.json"
-MAX_PAGE_CACHE = 5  # Current +- 2 pages
+MAX_PAGE_CACHE = 12  # keeps pages already scrolled past, no re-render when scrolling back
+MAX_DRAFT_CACHE = 150
 
 
 class PDFStudioError(Exception):
@@ -169,6 +170,7 @@ class PDFDocumentWrapper:
         self._rejected_annotations: List[Dict[str, Any]] = []
         self._annotation_load_status: str = "none"
         self._cache: OrderedDict[Tuple[int, float, str], Image.Image] = OrderedDict()
+        self._draft_cache: OrderedDict[Tuple[int, str], Image.Image] = OrderedDict()
         self._page_size_cache: Dict[int, Tuple[float, float]] = {}
         self._displaylist_cache: OrderedDict[int, Any] = OrderedDict()
         self._generation: int = 0
@@ -243,6 +245,7 @@ class PDFDocumentWrapper:
 
     def _clear_caches(self) -> None:
         self._cache.clear()
+        self._draft_cache.clear()
         self._page_size_cache.clear()
         self._displaylist_cache.clear()
         self._generation += 1
@@ -459,6 +462,35 @@ class PDFDocumentWrapper:
             scale = max(0.1, min(0.6, max_width / max(1.0, page.rect.width)))
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
             return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+
+    def render_draft(self, page_num: int, reading_mode: str = "dark", max_w: int = 300) -> Image.Image:
+        """Tiny, fast low-res page image used as an instant placeholder while the sharp page renders."""
+        key = (page_num, reading_mode)
+        with self._lock:
+            self._ensure_open()
+            cached = self._draft_cache.get(key)
+            if cached is not None:
+                self._draft_cache.move_to_end(key)
+                return cached
+            if not (0 <= page_num < self._doc.page_count):
+                raise PDFStudioError(f"Page {page_num + 1} out of range.")
+            gen = self._generation
+            page = self._doc[page_num]
+            scale = max(0.05, min(1.0, max_w / max(1.0, page.rect.width)))
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), colorspace=pymupdf.csRGB, alpha=False)
+            img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        out = apply_reading_mode(img, reading_mode)   # no photo_boxes: cheap on a small image
+        with self._lock:
+            if gen == self._generation:
+                self._draft_cache[key] = out
+                self._draft_cache.move_to_end(key)
+                while len(self._draft_cache) > MAX_DRAFT_CACHE:
+                    self._draft_cache.popitem(last=False)
+        return out
+
+    def get_cached_draft(self, page_num: int, reading_mode: str) -> Optional[Image.Image]:
+        """Non-blocking lookup (NO lock on purpose - called from the Tk main thread)."""
+        return self._draft_cache.get((page_num, reading_mode))
 
     # ------------------------------------------------------------------
     # Text extraction & search

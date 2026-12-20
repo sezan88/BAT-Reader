@@ -34,6 +34,7 @@ from core.security import (
 )
 from db.storage import StorageManager
 from ui.assets import resolve_asset
+from ui.icons import get_icon
 from ui.pomodoro import PomodoroController, PomodoroPopup
 from ui.recent_grid import RecentGrid
 from ui.sidebar import RightSidebar
@@ -326,7 +327,9 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.home_tab_btn = ctk.CTkButton(
             self.tab_bar,
-            text="🏠 Home",
+            text="Home",
+            image=get_icon("home", 16),
+            compound="left",
             width=76,
             height=26,
             fg_color=COLORS["surface"],

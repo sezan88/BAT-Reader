@@ -200,7 +200,7 @@ def get_icon(
     if cached is not None:
         return cached
     img = None
-    if name in ("eraser", "pen", "highlighter", "split", "image", "sticky"):
+    if name in ("eraser", "pen", "highlighter", "split", "image", "sticky", "screenshot", "pointer", "select", "tts", "home", "text", "open"):
         try:
             from ui.assets import resolve_asset
 

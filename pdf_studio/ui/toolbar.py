@@ -130,7 +130,7 @@ class Toolbar(ctk.CTkFrame):
             "settings": "settings", "pointer": "pointer", "arrow": "pointer", "select": "select",
             "highlighter": "highlighter", "pen": "pen", "eraser": "eraser",
             "text": "text", "image": "image", "sticky": "sticky", "shape": "shape",
-            "tts": "tts",
+            "tts": "tts", "screenshot": "screenshot",
         }
         img = get_icon(_ICON_MAP[key], 18) if key in _ICON_MAP else None
         btn = ctk.CTkButton(
@@ -159,7 +159,7 @@ class Toolbar(ctk.CTkFrame):
         p = self.primary
 
         # File group
-        self._make_btn(p, "📂", "Open PDF (Ctrl+O)", self.cb["open"])
+        self._make_btn(p, "📂", "Open PDF (Ctrl+O)", self.cb["open"], key="open")
         self._make_btn(p, "💾", "Save with Annotations (Ctrl+S)", self.cb["save"], key="save")
         self._make_btn(p, "Save As", "Save As...", self.cb["save_as"], width=62, key="save_as")
         self._make_btn(p, "Merge", "Merge multiple PDFs", self.cb["merge"], width=54)
@@ -194,7 +194,7 @@ class Toolbar(ctk.CTkFrame):
             ("🖍", "Highlighter (5 colors, adjustable opacity)", "highlighter", 34),
             ("✒", "Freehand Smooth Pen", "pen", 32),
             ("⌫", "Eraser (Click/drag to remove annotations)", "eraser", 32),
-            ("T", "Add Side Text Box", "text", 30),
+            ("T", "Typewriter", "text", 30),
             ("🖼", "Insert Image (PNG/JPG/WEBP)", "image", 32),
             ("📝", "Sticky Note", "sticky", 32),
             ("⬭", "Shape Tools (Rect/Ellipse/Arrow/Line)", "shape", 32),
@@ -244,9 +244,11 @@ class Toolbar(ctk.CTkFrame):
         for k, btn in self._tool_buttons.items():
             active = k == self.tool_state.active_tool
             btn.configure(
-                fg_color=COLORS["highlight"] if active else "transparent",
-                hover_color=COLORS["highlight_hover"] if active else COLORS["btn_hover"],
-                text_color="#ffffff" if active else COLORS["text_primary"],
+                fg_color=COLORS["tool_active"] if active else "transparent",
+                hover_color=COLORS["tool_active_hover"] if active else COLORS["btn_hover"],
+                border_width=1 if active else 0,
+                border_color=COLORS["tool_active_border"] if active else COLORS["panel"],
+                text_color=COLORS["tool_active_text"] if active else COLORS["text_primary"],
             )
 
     def _toggle_tts_bar(self) -> None:
@@ -691,7 +693,7 @@ class Toolbar(ctk.CTkFrame):
                 hover_color=hex_c,
                 text_color="#111111",
                 border_width=2 if selected else 1,
-                border_color=COLORS["highlight"] if selected else COLORS["border"],
+                border_color=COLORS["tool_active_border"] if selected else COLORS["border"],
                 command=lambda col=hex_c: self._set_highlight_color(col),
             )
             btn.pack(side="left", padx=3, pady=4)
