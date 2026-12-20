@@ -40,6 +40,7 @@ from ui.split_view import SplitViewContainer
 from ui.themes import COLORS, apply_global_theme, font_body, font_heading, font_label
 from ui.thumbnail_panel import ThumbnailPanel
 from ui.toolbar import ToolState, Toolbar
+from ui.win_titlebar import apply_dark_titlebar
 from utils.ai_sidebar import AISidebarService
 from utils.cloud_sync import CloudSyncManager
 from utils.screenshot import capture_screenshot_with_countdown
@@ -1188,6 +1189,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             else:
                 self.attributes("-fullscreen", False)
                 self.update_idletasks()
+                apply_dark_titlebar(self)
                 self.tab_bar.pack(fill="x", before=self.body_frame)
                 self.toolbar.pack(fill="x", before=self.body_frame)
                 self.status_bar.pack(fill="x", side="bottom")
@@ -1205,6 +1207,11 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                         self.geometry(f"+{max(0, self.winfo_x())}+20")
                 except Exception:
                     pass
+                apply_dark_titlebar(self)
+                self.after(
+                    80,
+                    lambda: apply_dark_titlebar(self) if self.winfo_exists() else None,
+                )
             fade_to(1.0, lambda: None)
 
         fade_to(0.25, apply_layout)
