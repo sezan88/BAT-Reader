@@ -33,6 +33,7 @@ from core.security import (
     verify_pdf_signatures,
 )
 from db.storage import StorageManager
+from ui.assets import resolve_asset
 from ui.pomodoro import PomodoroController, PomodoroPopup
 from ui.recent_grid import RecentGrid
 from ui.sidebar import RightSidebar
@@ -40,6 +41,7 @@ from ui.split_view import SplitViewContainer
 from ui.themes import COLORS, apply_global_theme, font_body, font_heading, font_label
 from ui.thumbnail_panel import ThumbnailPanel
 from ui.toolbar import ToolState, Toolbar
+from ui.win_frame import CaptionButtons, CustomFrame, scale_px
 from ui.win_titlebar import apply_dark_titlebar
 from utils.ai_sidebar import AISidebarService
 from utils.cloud_sync import CloudSyncManager
@@ -128,8 +130,14 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._settings_cache: dict = self.storage.get_settings()
         self._recent_thumbs: List[ImageTk.PhotoImage] = []
         self._closing: bool = False
+        self._custom_frame: Optional[CustomFrame] = None
+        self._caption_buttons: Optional[CaptionButtons] = None
+        self._title_logo_img: Optional[ctk.CTkImage] = None
+        self._title_logo_lbl: Optional[ctk.CTkLabel] = None
+        self._frame_refreshed_on_show: bool = False
 
         self._build_layout()
+        self._setup_custom_titlebar()
         _p(0.92, "Building interface")
         self._bind_shortcuts()
         self._setup_dnd()
@@ -177,6 +185,110 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.iconphoto(True, self._app_icon_photo)
         except Exception as exc:
             logger.warning("Could not set app icon: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Browser-style Custom Title Bar (TB2; falls back to native)
+    # ------------------------------------------------------------------
+    def _setup_custom_titlebar(self) -> None:
+        if os.environ.get("BATREADER_NATIVE_TITLEBAR", "").strip() == "1":
+            return
+        try:
+            drag_targets: List[tk.Widget] = [self.tab_bar, self.tabs_canvas, self.tabs_inner]
+            tab_bar_cv = getattr(self.tab_bar, "_canvas", None)
+            if tab_bar_cv is not None:
+                drag_targets.append(tab_bar_cv)
+            inner_cv = getattr(self.tabs_inner, "_canvas", None)
+            if inner_cv is not None:
+                drag_targets.append(inner_cv)
+
+            frame = CustomFrame(
+                self,
+                drag_widgets=drag_targets,
+                resize_grips=True,
+                border_color=COLORS["border"],
+                grip_bg=COLORS["bg"],
+            )
+            if not frame.attach():
+                return
+            self._custom_frame = frame
+
+            # Left: logo only (no title text anywhere in the title row)
+            logo_path = resolve_asset("assets", "icons", "logo.png")
+            if logo_path is not None and os.path.isfile(str(logo_path)):
+                try:
+                    with Image.open(logo_path) as im:
+                        pil_logo = im.convert("RGBA").resize(
+                            (20, 20), Image.Resampling.LANCZOS
+                        )
+                    self._title_logo_img = ctk.CTkImage(
+                        light_image=pil_logo, dark_image=pil_logo, size=(20, 20)
+                    )
+                    self._title_logo_lbl = ctk.CTkLabel(
+                        self.tab_bar,
+                        text="",
+                        image=self._title_logo_img,
+                        width=24,
+                        height=24,
+                        fg_color="transparent",
+                    )
+                    self._title_logo_lbl.pack(
+                        side="left", before=self.tabs_canvas, padx=(10, 4), pady=4
+                    )
+                    frame.bind_drag(self._title_logo_lbl)
+                    inner_lbl = getattr(self._title_logo_lbl, "_label", None)
+                    if inner_lbl is not None:
+                        frame.bind_drag(inner_lbl)
+                except Exception as exc:
+                    logger.warning("Could not load title bar logo: %s", exc)
+
+            # Rightmost: flat minimize / maximize-restore / close buttons
+            # Packing before home_tab_btn guarantees order: [Home] [min][max][close]
+            hwnd = frame.get_hwnd()
+            btn_h = scale_px(36, hwnd)
+            btn_w = scale_px(46, hwnd)
+            caps = CaptionButtons(
+                self.tab_bar,
+                frame,
+                bg=COLORS["bg"],
+                fg=COLORS["text_primary"],
+                hover_bg=COLORS["btn_hover"],
+                height=btn_h,
+                btn_width=btn_w,
+            )
+            caps.pack(side="right", fill="y", before=self.home_tab_btn)
+            self._caption_buttons = caps
+            frame.on_state_change = caps.set_maximized
+            caps.set_maximized(frame.is_maximized())
+
+            # Re-issue SWP_FRAMECHANGED once after the first deiconify/show
+            def _on_first_map(_e: Any = None) -> None:
+                if self._frame_refreshed_on_show:
+                    return
+                self._frame_refreshed_on_show = True
+                if self._custom_frame is not None and self._custom_frame.is_attached:
+                    self._custom_frame.refresh_frame()
+
+            self.bind("<Map>", _on_first_map, add="+")
+        except Exception:
+            logger.exception("Custom title bar setup failed; keeping native title bar")
+            if self._custom_frame is not None:
+                try:
+                    self._custom_frame.detach()
+                except Exception:
+                    pass
+                self._custom_frame = None
+            if self._caption_buttons is not None:
+                try:
+                    self._caption_buttons.destroy()
+                except Exception:
+                    pass
+                self._caption_buttons = None
+            if self._title_logo_lbl is not None:
+                try:
+                    self._title_logo_lbl.destroy()
+                except Exception:
+                    pass
+                self._title_logo_lbl = None
 
     # ------------------------------------------------------------------
     # Main Layout Construction
@@ -1182,6 +1294,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 self.right_sidebar.grid_remove()
                 self.body_frame.grid_columnconfigure(2, minsize=0)
                 self.update_idletasks()
+                if self._custom_frame is not None and self._custom_frame.is_attached:
+                    self._custom_frame.set_enabled(False)
                 self.attributes("-fullscreen", True)
                 self.lift()
                 self.focus_force()
@@ -1189,7 +1303,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             else:
                 self.attributes("-fullscreen", False)
                 self.update_idletasks()
-                apply_dark_titlebar(self)
                 self.tab_bar.pack(fill="x", before=self.body_frame)
                 self.toolbar.pack(fill="x", before=self.body_frame)
                 self.status_bar.pack(fill="x", side="bottom")
@@ -1207,11 +1320,20 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                         self.geometry(f"+{max(0, self.winfo_x())}+20")
                 except Exception:
                     pass
-                apply_dark_titlebar(self)
-                self.after(
-                    80,
-                    lambda: apply_dark_titlebar(self) if self.winfo_exists() else None,
-                )
+                if self._custom_frame is not None and self._custom_frame.is_attached:
+                    self._custom_frame.set_enabled(True)
+                    self.after(
+                        80,
+                        lambda: self._custom_frame.refresh_frame()
+                        if self.winfo_exists() and self._custom_frame is not None
+                        else None,
+                    )
+                else:
+                    apply_dark_titlebar(self)
+                    self.after(
+                        80,
+                        lambda: apply_dark_titlebar(self) if self.winfo_exists() else None,
+                    )
             fade_to(1.0, lambda: None)
 
         fade_to(0.25, apply_layout)
@@ -1572,6 +1694,11 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             doc.close()
         self._secondary_docs.clear()
         self.storage.close()
+        if self._custom_frame is not None:
+            try:
+                self._custom_frame.detach()
+            except Exception:
+                pass
         self.destroy()
 
 
