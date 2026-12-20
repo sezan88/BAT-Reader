@@ -115,7 +115,23 @@ def _draw_icon_pil(name: str, size: int, fg_hex: str) -> Image.Image:
         d.line([(p + s * 0.06, q - s * 0.06), (q - s * 0.06, p + s * 0.06)], fill=col, width=w)
         d.polygon([(p, q), (p + s * 0.14, q - s * 0.04), (p + s * 0.04, q - s * 0.14)], fill=col)
     elif name == "eraser":
-        d.polygon([(cx - s * 0.24, cy + s * 0.04), (cx + s * 0.06, p + s * 0.06), (q - s * 0.04, cy - s * 0.04), (cx - s * 0.06, q - s * 0.06)], outline=col, width=w)
+        # Tilted two-tone eraser block with solid tip, crisp outline, and surface baseline
+        tip = [
+            (p + s * 0.04, cy + s * 0.06),
+            (cx - s * 0.02, cy - s * 0.08),
+            (cx + s * 0.14, q - s * 0.22),
+            (cx - s * 0.04, q - s * 0.06),
+        ]
+        body = [
+            (p + s * 0.04, cy + s * 0.06),
+            (cx + s * 0.08, p + s * 0.06),
+            (q - s * 0.04, cy - s * 0.06),
+            (cx - s * 0.04, q - s * 0.06),
+        ]
+        d.polygon(tip, fill=col)
+        d.polygon(body, outline=col, width=w)
+        d.line([(cx - s * 0.02, cy - s * 0.08), (cx + s * 0.14, q - s * 0.22)], fill=col, width=w)
+        d.line([(p + s * 0.02, q - s * 0.04), (q - s * 0.02, q - s * 0.04)], fill=col, width=w)
     elif name == "text":
         d.line([(p + s * 0.04, p + s * 0.06), (q - s * 0.04, p + s * 0.06)], fill=col, width=w)
         d.line([(cx, p + s * 0.06), (cx, q - s * 0.04)], fill=col, width=w)
@@ -186,7 +202,23 @@ def get_icon(
     cached = _ICON_CACHE.get(key)
     if cached is not None:
         return cached
-    img = _draw_icon_pil(name, size, resolved_hex)
+    img = None
+    if name in ("eraser", "pen", "highlighter", "split", "image", "sticky"):
+        try:
+            from ui.assets import resolve_asset
+
+            asset_path = resolve_asset("assets", "icons", f"{name}.png")
+            if asset_path is not None:
+                loaded = Image.open(asset_path).convert("RGBA")
+                img = loaded.resize((size, size), Image.Resampling.LANCZOS)
+                if state == "disabled":
+                    r, g, b, a = img.split()
+                    a = a.point(lambda px: int(px * 0.45))
+                    img = Image.merge("RGBA", (r, g, b, a))
+        except Exception:
+            img = None
+    if img is None:
+        img = _draw_icon_pil(name, size, resolved_hex)
     ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=(size, size))
     _ICON_CACHE[key] = ctk_img
     return ctk_img
