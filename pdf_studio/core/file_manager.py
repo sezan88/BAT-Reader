@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import logging
 import os
+import re
+import tempfile
 from typing import Callable, List, Optional, Tuple
 
 import pymupdf
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
 
-from core.pdf_engine import PDFStudioError
+from core.pdf_engine import MAX_OPEN_PDF_BYTES, PDFStudioError
 
 logger = logging.getLogger("pdf_studio.file_manager")
 
@@ -28,7 +30,31 @@ def validate_pdf_path(path: str) -> str:
         header = f.read(5)
     if header != b"%PDF-":
         raise PDFStudioError(f"Invalid PDF file header in '{os.path.basename(abs_path)}'.")
+    if os.path.getsize(abs_path) > MAX_OPEN_PDF_BYTES:
+        raise PDFStudioError(
+            f"This PDF is larger than the {MAX_OPEN_PDF_BYTES // (1024*1024)} MB safety limit and cannot be opened."
+        )
     return abs_path
+
+
+def _write_pdf_atomic(writer: PdfWriter, output_path: str) -> str:
+    """Write a pypdf PdfWriter to a temp file in the same dir and atomically replace."""
+    out_abs = os.path.abspath(output_path)
+    out_dir = os.path.dirname(out_abs) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(suffix=".pdf", dir=out_dir)
+    try:
+        with os.fdopen(fd, "wb") as out_f:
+            writer.write(out_f)
+        os.replace(tmp_path, out_abs)
+        return out_abs
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+        raise
 
 
 def get_pdf_preview_info(path: str, thumb_width: int = 96) -> Tuple[int, Image.Image]:
@@ -59,16 +85,22 @@ def merge_pdfs(
 
     writer = PdfWriter()
     total = len(input_paths)
+    out_real = os.path.realpath(output_path)
 
     try:
         for idx, path in enumerate(input_paths):
             valid_path = validate_pdf_path(path)
+            if os.path.realpath(valid_path) == out_real:
+                raise PDFStudioError("Output file must differ from the input files.")
             if progress_cb:
                 progress_cb(idx / total, f"Reading {os.path.basename(valid_path)}...")
             reader = PdfReader(valid_path)
             if reader.is_encrypted:
                 try:
-                    reader.decrypt("")
+                    if reader.decrypt("") == 0:
+                        raise PDFStudioError("Cannot process encrypted PDF.")
+                except PDFStudioError:
+                    raise
                 except Exception as exc:
                     raise PDFStudioError(
                         f"Cannot merge encrypted PDF: {os.path.basename(valid_path)}"
@@ -79,10 +111,7 @@ def merge_pdfs(
         if progress_cb:
             progress_cb(0.9, "Writing merged PDF...")
 
-        out_abs = os.path.abspath(output_path)
-        os.makedirs(os.path.dirname(out_abs) or ".", exist_ok=True)
-        with open(out_abs, "wb") as out_f:
-            writer.write(out_f)
+        out_abs = _write_pdf_atomic(writer, output_path)
 
         if progress_cb:
             progress_cb(1.0, "Merge complete!")
@@ -113,10 +142,13 @@ def split_pdf(
     try:
         reader = PdfReader(valid_path)
         if reader.is_encrypted:
-            reader.decrypt("")
+            if reader.decrypt("") == 0:
+                raise PDFStudioError("Cannot process encrypted PDF.")
         total_pages = len(reader.pages)
         os.makedirs(output_dir, exist_ok=True)
         stem = base_name or os.path.splitext(os.path.basename(valid_path))[0]
+        stem = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", stem).strip(". ") or "split"
+        in_real = os.path.realpath(valid_path)
         created_files: List[str] = []
 
         for idx, (start_1, end_1) in enumerate(ranges):
@@ -133,9 +165,10 @@ def split_pdf(
 
             out_name = f"{stem}_pages_{start_1}-{end_1}.pdf"
             out_path = os.path.join(output_dir, out_name)
-            with open(out_path, "wb") as out_f:
-                writer.write(out_f)
-            created_files.append(out_path)
+            if os.path.realpath(out_path) == in_real:
+                raise PDFStudioError("Output file must differ from the input files.")
+            out_abs = _write_pdf_atomic(writer, out_path)
+            created_files.append(out_abs)
 
         if progress_cb:
             progress_cb(1.0, f"Created {len(created_files)} PDF file(s).")
@@ -153,14 +186,13 @@ def extract_single_page(input_path: str, page_index_0: int, output_path: str) ->
     """Extract one page (0-based) to a standalone PDF using pypdf."""
     valid_path = validate_pdf_path(input_path)
     reader = PdfReader(valid_path)
+    if reader.is_encrypted and reader.decrypt("") == 0:
+        raise PDFStudioError("Cannot process encrypted PDF.")
     if not (0 <= page_index_0 < len(reader.pages)):
         raise PDFStudioError(f"Page {page_index_0 + 1} out of range.")
     writer = PdfWriter()
     writer.add_page(reader.pages[page_index_0])
-    out_abs = os.path.abspath(output_path)
-    with open(out_abs, "wb") as f:
-        writer.write(f)
-    return out_abs
+    return _write_pdf_atomic(writer, output_path)
 
 
 def export_page_as_image(

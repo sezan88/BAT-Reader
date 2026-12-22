@@ -10,7 +10,10 @@ import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -37,9 +40,55 @@ KEYRING_GDRIVE_USER = "gdrive_oauth_token"
 MAX_STEG_IMAGE_PIXELS = 20_000_000
 
 
+def _restrict_win_acl(path: str, is_dir: bool = False) -> None:
+    """Restrict file or directory ACL to the current Windows user (best effort)."""
+    if sys.platform != "win32":
+        return
+    username = os.environ.get("USERNAME", "").strip()
+    if not username:
+        return
+    try:
+        grant = f"{username}:(OI)(CI)F" if is_dir else f"{username}:F"
+        r1 = subprocess.run(
+            ["icacls", path, "/grant:r", grant],
+            check=False,
+            capture_output=True,
+            creationflags=0x08000000,
+        )
+        if r1.returncode == 0:
+            subprocess.run(
+                ["icacls", path, "/inheritance:r"],
+                check=False,
+                capture_output=True,
+                creationflags=0x08000000,
+            )
+        if not is_dir and os.path.isfile(path):
+            try:
+                with open(path, "rb"):
+                    pass
+            except OSError:
+                subprocess.run(
+                    ["icacls", path, "/reset"],
+                    check=False,
+                    capture_output=True,
+                    creationflags=0x08000000,
+                )
+    except Exception:
+        pass
+
+
+def wipe_secret_buffer(b: bytearray) -> None:
+    """Overwrite a mutable bytearray secret buffer with zeros."""
+    for i in range(len(b)):
+        b[i] = 0
+
+
 def _app_data_dir() -> str:
     base = os.path.join(os.path.expanduser("~"), ".pdf_studio")
+    created = not os.path.exists(base)
     os.makedirs(base, exist_ok=True)
+    if created:
+        _restrict_win_acl(base, is_dir=True)
     return base
 
 
@@ -55,6 +104,7 @@ class SecretVault:
     """Stores sensitive API keys encrypted with Fernet; master key kept in OS keyring."""
 
     def __init__(self, vault_dir: Optional[str] = None) -> None:
+        self._lock = threading.RLock()
         self._dir = vault_dir or _app_data_dir()
         os.makedirs(self._dir, exist_ok=True)
         self._vault_path = os.path.join(self._dir, "secrets.enc")
@@ -116,46 +166,50 @@ class SecretVault:
             return {}
 
     def _save_all(self, data: Dict[str, str]) -> None:
-        if not self.available or self._fernet is None:
-            raise VaultUnavailableError("Secure storage (OS keyring) is unavailable; the key was not saved.")
-        raw = json.dumps(data).encode("utf-8")
-        enc = self._fernet.encrypt(raw)
-        fd, tmp_path = tempfile.mkstemp(dir=self._dir, prefix=".secrets_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as f:
-                f.write(enc)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, self._vault_path)
+        with self._lock:
+            if not self.available or self._fernet is None:
+                raise VaultUnavailableError("Secure storage (OS keyring) is unavailable; the key was not saved.")
+            raw = json.dumps(data).encode("utf-8")
+            enc = self._fernet.encrypt(raw)
+            fd, tmp_path = tempfile.mkstemp(dir=self._dir, prefix=".secrets_", suffix=".tmp")
             try:
-                os.chmod(self._vault_path, 0o600)
-            except Exception:
-                pass
-        except Exception:
-            if os.path.exists(tmp_path):
+                with os.fdopen(fd, "wb") as f:
+                    f.write(enc)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self._vault_path)
                 try:
-                    os.remove(tmp_path)
+                    os.chmod(self._vault_path, 0o600)
                 except Exception:
                     pass
-            raise
+                _restrict_win_acl(self._vault_path, is_dir=False)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+                raise
 
     def set_secret(self, name: str, value: str) -> None:
-        if not self.available:
-            raise VaultUnavailableError("Secure storage (OS keyring) is unavailable; the key was not saved.")
-        self._corrupt_detected = False
-        data = self._load_all()
-        if self._corrupt_detected:
-            raise VaultCorruptError("Encrypted vault was corrupted and quarantined; refusing to overwrite.")
-        if value:
-            data[name] = value
-        else:
-            data.pop(name, None)
-        self._save_all(data)
+        with self._lock:
+            if not self.available:
+                raise VaultUnavailableError("Secure storage (OS keyring) is unavailable; the key was not saved.")
+            self._corrupt_detected = False
+            data = self._load_all()
+            if self._corrupt_detected:
+                raise VaultCorruptError("Encrypted vault was corrupted and quarantined; refusing to overwrite.")
+            if value:
+                data[name] = value
+            else:
+                data.pop(name, None)
+            self._save_all(data)
 
     def get_secret(self, name: str, default: str = "") -> str:
-        if not self.available:
-            return default
-        return self._load_all().get(name, default)
+        with self._lock:
+            if not self.available:
+                return default
+            return self._load_all().get(name, default)
 
     @staticmethod
     def save_oauth_token(token_json: str) -> None:
@@ -259,7 +313,7 @@ def _validate_byterange(
 def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
     """Scan PDF for /Sig digital signatures and verify using cryptography + CMS ASN.1."""
     abs_path = os.path.abspath(file_path)
-    if os.path.getsize(abs_path) > 512 * 1024 * 1024:
+    if os.path.getsize(abs_path) > 100 * 1024 * 1024:
         raise ValueError("file too large")
     with open(abs_path, "rb") as f:
         pdf_bytes = f.read()
@@ -391,23 +445,65 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
             if attrs_der.startswith(b"\xa0"):
                 attrs_der = b"\x31" + attrs_der[1:]
 
-            # Try verifying signature against any certificate in chain
-            verified_cert: Optional[x509.Certificate] = None
-            for cert in certs:
-                pub = cert.public_key()
+            # Identify signer certificate named by signer_info["sid"]
+            sid = signer_info["sid"]
+            matched_cert: Optional[x509.Certificate] = None
+            sid_name = sid.getName()
+            if sid_name == "issuerAndSerialNumber":
+                target_serial = int(sid["issuerAndSerialNumber"]["serialNumber"])
+                for cert in certs:
+                    if cert.serial_number == target_serial:
+                        matched_cert = cert
+                        break
+            else:
+                # subjectKeyIdentifier
                 try:
-                    if isinstance(pub, rsa.RSAPublicKey):
-                        pub.verify(sig_bytes, attrs_der, asym_padding.PKCS1v15(), hash_alg)
-                        verified_cert = cert
-                        break
-                    elif isinstance(pub, ec.EllipticCurvePublicKey):
-                        pub.verify(sig_bytes, attrs_der, ec.ECDSA(hash_alg))
-                        verified_cert = cert
-                        break
+                    target_ski = bytes(sid["subjectKeyIdentifier"])
                 except Exception:
-                    continue
+                    target_ski = b""
+                if target_ski:
+                    for cert in certs:
+                        try:
+                            ext = cert.extensions.get_extension_for_class(x509.SubjectKeyIdentifier)
+                            if ext.value.digest == target_ski:
+                                matched_cert = cert
+                                break
+                        except x509.ExtensionNotFound:
+                            continue
 
-            main_cert = verified_cert or certs[0]
+            if matched_cert is None:
+                results.append(
+                    SignatureInfo(
+                        field_name=fname,
+                        signer_name=_x509_cn(certs[0].subject),
+                        issuer_name=_x509_cn(certs[0].issuer),
+                        sign_date=signing_time,
+                        cert_valid_from=certs[0].not_valid_before_utc.strftime("%Y-%m-%d"),
+                        cert_valid_to=certs[0].not_valid_after_utc.strftime("%Y-%m-%d"),
+                        cert_currently_valid=False,
+                        modified_after_signing=modified_after,
+                        signature_valid=False,
+                        status_label="INVALID",
+                        details="Signer certificate not found in signature.",
+                        signer_trusted=False,
+                    )
+                )
+                continue
+
+            # Verify signature ONLY with the matched signer cert's public key
+            verified_cert: Optional[x509.Certificate] = None
+            pub = matched_cert.public_key()
+            try:
+                if isinstance(pub, rsa.RSAPublicKey):
+                    pub.verify(sig_bytes, attrs_der, asym_padding.PKCS1v15(), hash_alg)
+                    verified_cert = matched_cert
+                elif isinstance(pub, ec.EllipticCurvePublicKey):
+                    pub.verify(sig_bytes, attrs_der, ec.ECDSA(hash_alg))
+                    verified_cert = matched_cert
+            except Exception:
+                verified_cert = None
+
+            main_cert = matched_cert
             signer_cn = _x509_cn(main_cert.subject)
             issuer_cn = _x509_cn(main_cert.issuer)
             now_utc = datetime.datetime.now(datetime.timezone.utc)
@@ -416,7 +512,14 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
             )
 
             sig_ok = (verified_cert is not None) and digest_matches and (not modified_after)
-            weak_note = "WEAK: SHA-1. " if digest_oid == "1.3.14.3.2.26" else ""
+            is_weak_sha1 = digest_oid == "1.3.14.3.2.26"
+            is_weak_rsa = isinstance(pub, rsa.RSAPublicKey) and pub.key_size < 2048
+            weak_notes: List[str] = []
+            if is_weak_sha1:
+                weak_notes.append("WEAK: SHA-1.")
+            if is_weak_rsa:
+                weak_notes.append("WEAK: RSA key < 2048 bits.")
+            weak_note = (" ".join(weak_notes) + " ") if weak_notes else ""
             expiry_note = (
                 ""
                 if cert_valid_now
@@ -430,6 +533,12 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
                 detail = (
                     f"{weak_note}Bytes were appended after this signature (incremental update). "
                     f"Content after the signed range is NOT covered.{expiry_note}"
+                )
+            elif is_weak_sha1 or is_weak_rsa:
+                status = "WEAK_ALGORITHM"
+                detail = (
+                    f"{weak_note}Cryptographic signature ({hash_name.upper()}) and ByteRange verified intact. "
+                    f"Signer identity NOT verified (no trust-chain validation).{expiry_note}"
                 )
             else:
                 status = "INTEGRITY_OK"
@@ -502,6 +611,8 @@ def scan_pdf_steganography(
     from stegano import lsb  # Lazy load heavy/specialized module
 
     abs_path = os.path.abspath(file_path)
+    if os.path.getsize(abs_path) > 100 * 1024 * 1024:
+        raise ValueError("file too large")
     findings: List[StegoFinding] = []
     overall = "Clean"
 
@@ -587,6 +698,19 @@ def scan_pdf_steganography(
                     seen_xrefs.add(xref)
                     image_tasks.append((pno + 1, xref, iw, ih))
 
+        if len(image_tasks) > 500:
+            dropped = len(image_tasks) - 500
+            image_tasks = image_tasks[:500]
+            images_skipped += dropped
+            elevate("Suspicious")
+            findings.append(
+                StegoFinding(
+                    category="Size Guard",
+                    severity="Suspicious",
+                    location="Image Scan Limit",
+                    description=f"Scan truncated to first 500 images ({dropped} skipped).",
+                )
+            )
         total_imgs = len(image_tasks)
         for idx, (page_1, xref, iw, ih) in enumerate(image_tasks):
             if progress_cb:

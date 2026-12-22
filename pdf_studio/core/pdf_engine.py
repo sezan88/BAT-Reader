@@ -36,6 +36,7 @@ logger = logging.getLogger("pdf_studio.pdf_engine")
 EMBEDDED_ANNOT_NAME = "pdf_studio_annotations.json"
 MAX_PAGE_CACHE = 12  # keeps pages already scrolled past, no re-render when scrolling back
 MAX_DRAFT_CACHE = 150
+MAX_OPEN_PDF_BYTES = 500 * 1024 * 1024  # 500 MB
 
 
 class PDFStudioError(Exception):
@@ -180,6 +181,10 @@ class PDFDocumentWrapper:
 
         self._doc: Optional[pymupdf.Document] = None
         try:
+            if os.path.getsize(self.file_path) > MAX_OPEN_PDF_BYTES:
+                raise PDFStudioError(
+                    f"This PDF is larger than the {MAX_OPEN_PDF_BYTES // (1024*1024)} MB safety limit and cannot be opened."
+                )
             self._doc = pymupdf.open(self.file_path)
             if self._doc.is_encrypted and not self._doc.authenticate(""):
                 raise PDFStudioError(
@@ -187,6 +192,8 @@ class PDFDocumentWrapper:
                 )
             if self._doc.page_count == 0:
                 raise PDFStudioError("The PDF file contains zero pages or is corrupted.")
+            if self._doc.page_count > 20000:
+                raise PDFStudioError("This PDF has too many pages to open safely.")
             self.file_hash: str = compute_file_hash(self.file_path)
             self._load_embedded_annotations()
             if self._annotation_load_status in ("valid", "partial"):
@@ -268,6 +275,19 @@ class PDFDocumentWrapper:
                 if EMBEDDED_ANNOT_NAME not in names:
                     self._annotation_load_status = "missing"
                     return
+                try:
+                    info = self._doc.embfile_info(EMBEDDED_ANNOT_NAME) or {}
+                    rep_len = info.get("length")
+                    if rep_len is None:
+                        rep_len = info.get("size")
+                    if isinstance(rep_len, int) and rep_len > MAX_PAYLOAD_BYTES:
+                        raise ValueError(
+                            f"Embedded annotation payload exceeds {MAX_PAYLOAD_BYTES} bytes."
+                        )
+                except ValueError:
+                    raise
+                except Exception:
+                    pass
                 raw = self._doc.embfile_get(EMBEDDED_ANNOT_NAME)
                 if len(raw) > MAX_PAYLOAD_BYTES:
                     raise ValueError(f"Embedded annotation payload exceeds {MAX_PAYLOAD_BYTES} bytes.")

@@ -18,9 +18,10 @@ MAX_ANNOTATIONS = 5000
 MAX_PEN_POINTS = 20000
 MAX_TEXT_CHARS = 20000
 MAX_RECTS_PER_HIGHLIGHT = 2000
-MAX_TOTAL_IMAGE_BYTES = 100 * 1024 * 1024
-MAX_IMAGE_PIXELS = 50_000_000
-MAX_PAYLOAD_BYTES = 128 * 1024 * 1024
+MAX_TOTAL_IMAGE_BYTES = 30 * 1024 * 1024
+MAX_IMAGE_PIXELS = 16_000_000
+MAX_PAYLOAD_BYTES = 48 * 1024 * 1024
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -46,7 +47,7 @@ def _new_id() -> str:
 
 
 _HEX_RE = re.compile(r"^#?[0-9a-fA-F]{6}$")
-MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MB
+MAX_IMAGE_BYTES = 8 * 1024 * 1024  # 8 MB
 SUPPORTED_IMAGE_FORMATS = {"PNG", "JPEG", "WEBP", "BMP", "GIF", "TIFF"}
 
 
@@ -348,6 +349,8 @@ class ImageAnnot:
         b64_raw = data.get("image_b64")
         if not isinstance(b64_raw, str) or not b64_raw.strip():
             raise ValueError("Missing or empty image_b64 payload.")
+        if len(b64_raw) > (MAX_IMAGE_BYTES * 4) // 3 + 8:
+            raise ValueError("Image payload too large.")
         try:
             raw_bytes = base64.b64decode(b64_raw.encode("ascii"), validate=True)
         except Exception as exc:
@@ -650,6 +653,16 @@ class AnnotationManager:
         return items
 
     def add(self, annot: AnyAnnotation) -> None:
+        if isinstance(annot, ImageAnnot):
+            if len(annot.image_bytes) > MAX_IMAGE_BYTES:
+                raise ValueError("Image is larger than 8 MB.")
+            total = sum(
+                len(a.image_bytes)
+                for a in self.all_annotations()
+                if isinstance(a, ImageAnnot)
+            )
+            if total + len(annot.image_bytes) > MAX_TOTAL_IMAGE_BYTES:
+                raise ValueError("Total images in this document would exceed 30 MB.")
         if not isinstance(annot.page, int) or annot.page < 0:
             raise ValueError(f"Invalid annotation page index: {annot.page!r}")
         if not isinstance(annot.id, str) or not annot.id.strip():

@@ -353,6 +353,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             "toggle_thumbs": self.toggle_thumbnails,
             "zoom_out": self.zoom_out,
             "zoom_reset": self.zoom_reset,
+            "zoom_set": self.zoom_set_percent,
             "zoom_in": self.zoom_in,
             "cycle_mode": self.cycle_reading_mode,
             "toggle_split": self.toggle_split_view,
@@ -432,6 +433,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             on_jump_to_page=lambda p: self.split_view.active_panel.goto_page(p),
             on_open_settings=self.open_settings_dialog,
             get_selected_text_cb=lambda: self.split_view.active_panel._selected_text,
+            confirm_external=self._confirm_external_service,
         )
         self.right_sidebar.grid(row=0, column=2, sticky="nsew")
 
@@ -497,8 +499,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def _bind_shortcuts(self) -> None:
         self.bind("<Control-o>", lambda _e: self.open_pdf_dialog())
         self.bind("<Control-O>", lambda _e: self.open_pdf_dialog())
-        self.bind("<Control-s>", lambda _e: self.save_current_pdf())
-        self.bind("<Control-S>", lambda _e: self.save_as_pdf())
+        self.bind("<Control-s>", self._on_ctrl_s)
+        self.bind("<Control-S>", self._on_ctrl_s)
         self.bind("<Control-f>", lambda _e: self.open_search())
         self.bind("<Control-F>", lambda _e: self.open_search())
         self.bind("<Control-w>", lambda _e: self.close_active_tab())
@@ -898,13 +900,25 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     # ------------------------------------------------------------------
     # Save / Auto-save / Undo / Redo
     # ------------------------------------------------------------------
+    def _on_ctrl_s(self, event: tk.Event) -> str:
+        # Bit 0x0001 = Shift. Caps Lock (0x0002) is deliberately ignored.
+        if event.state & 0x0001:
+            self.save_as_pdf()
+        else:
+            self.save_current_pdf()
+        return "break"
+
     def save_current_pdf(self) -> None:
         doc = self.active_doc
         if doc is None:
             return
         if self._save_doc(doc):
             self._rebuild_tab_bar()
-            if self.storage.get_setting("auto_sync_enabled", False) and self.cloud_sync.is_connected():
+            if (
+                self.storage.get_setting("auto_sync_enabled", False)
+                and self.storage.get_setting("allow_external_services", False)
+                and self.cloud_sync.is_connected()
+            ):
                 self.sync_current_pdf(silent=True)
 
     def save_as_pdf(self) -> None:
@@ -951,7 +965,19 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             messagebox.showerror("Save Error", f"Failed to save PDF: {exc}")
             return False
 
+    def _focus_in_zoom_entry(self) -> bool:
+        try:
+            ze = getattr(self.toolbar, "zoom_entry", None)
+            if ze is None:
+                return False
+            f = self.focus_get()
+            return f is ze or f is getattr(ze, "_entry", None)
+        except Exception:
+            return False
+
     def undo_action(self) -> None:
+        if self._focus_in_zoom_entry():
+            return
         doc = self.active_doc
         if doc is None:
             return
@@ -963,6 +989,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self._refresh_toolbar_state()
 
     def redo_action(self) -> None:
+        if self._focus_in_zoom_entry():
+            return
         doc = self.active_doc
         if doc is None:
             return
@@ -1106,6 +1134,13 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if p.doc:
             p.set_zoom(1.0, smooth=True)
 
+    def zoom_set_percent(self, pct: float) -> None:
+        p = self.split_view.active_panel
+        if p.doc:
+            p.set_zoom(max(0.5, min(4.0, pct / 100.0)), smooth=False)
+            self.toolbar.update_zoom_label(p.zoom)
+            p.canvas.focus_set()
+
     def cycle_reading_mode(self) -> None:
         order = ["dark", "sepia", "light"]
         next_mode = order[(order.index(self.reading_mode) + 1) % len(order)]
@@ -1237,6 +1272,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 p.search_host = self.toolbar
 
     def _on_ctrl_c(self, _event=None) -> None:
+        if self._focus_in_zoom_entry():
+            return
         if self.split_view.active_panel.copy_selected_text():
             self.set_status_message("Selected text copied to clipboard.")
 
@@ -1415,9 +1452,22 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             self.split_view.active_panel.highlight_tts_sentence("")
         self.set_status_message("TTS Stopped")
 
+    def _confirm_external_service(self, what: str, service: str) -> bool:
+        settings = self.storage.get_settings()
+        if settings.get("allow_external_services", False):
+            return True
+        ok = messagebox.askyesno(
+            "External Service Confirmation",
+            f"Send {what} to {service}?\n\n"
+            "You can allow external services permanently in Settings.",
+        )
+        return bool(ok)
+
     def translate_current_page(self) -> None:
         panel = self.split_view.active_panel
         if panel.doc is None:
+            return
+        if not self._confirm_external_service("the current page text", "Google Translation / Gemini"):
             return
         text = panel.doc.get_page_text(panel.current_page)
         panel.show_translation_loading()
@@ -1446,6 +1496,11 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             if not silent:
                 messagebox.showinfo("Cloud Sync", "Open a PDF document before syncing.")
             return
+        if not self.storage.get_settings().get("allow_external_services", False):
+            if silent:
+                return
+            if not self._confirm_external_service("This PDF file", "your Google Drive"):
+                return
         if doc.is_dirty:
             self._save_doc(doc)
 
@@ -2170,6 +2225,8 @@ class SignatureVerifyDialog(_BaseModal):
         for s in sigs:
             if s.status_label == "INTEGRITY_OK":
                 badge_col = COLORS["success"]
+            elif s.status_label == "WEAK_ALGORITHM":
+                badge_col = "#f59e0b"
             elif s.status_label == "MODIFIED_AFTER_SIGNING":
                 badge_col = "#f59e0b"
             else:
@@ -2460,8 +2517,13 @@ class SettingsDialog(_BaseModal):
 
         gem_row = ctk.CTkFrame(scroll, fg_color="transparent")
         gem_row.pack(fill="x", padx=12, pady=4)
-        self.api_entry = ctk.CTkEntry(gem_row, font=font_body(), show="*")
-        self.api_entry.insert(0, self.ai_service.get_api_key())
+        self._has_saved_key = bool(self.ai_service.get_api_key())
+        self.api_entry = ctk.CTkEntry(
+            gem_row,
+            font=font_body(),
+            show="*",
+            placeholder_text="••••••••  (key saved - type a new one to replace)" if self._has_saved_key else "Enter Gemini API key",
+        )
         self.api_entry.pack(side="left", fill="x", expand=True, padx=(0, 8))
 
         self.gem_connect_btn = ctk.CTkButton(
@@ -2490,6 +2552,15 @@ class SettingsDialog(_BaseModal):
             scroll,
             text="Auto-Sync to Google Drive on Save",
             variable=self.autosync_var,
+            font=font_body(),
+            fg_color=COLORS["highlight"],
+        ).pack(anchor="w", padx=12, pady=4)
+
+        self.allow_ext_var = ctk.BooleanVar(value=bool(s.get("allow_external_services", False)))
+        ctk.CTkCheckBox(
+            scroll,
+            text="Allow sending text/files to external services (AI assistant, translation, Google Drive)",
+            variable=self.allow_ext_var,
             font=font_body(),
             fg_color=COLORS["highlight"],
         ).pack(anchor="w", padx=12, pady=4)
@@ -2542,6 +2613,8 @@ class SettingsDialog(_BaseModal):
         ctk.CTkOptionMenu(row, values=values, variable=var, width=180).pack(side="right")
 
     def _load_gdrive_json(self) -> None:
+        import json as _json
+
         path = filedialog.askopenfilename(
             title="Select Google OAuth client_secrets.json",
             filetypes=[("JSON Files", "*.json")],
@@ -2549,11 +2622,20 @@ class SettingsDialog(_BaseModal):
         if not path:
             return
         try:
+            if os.path.getsize(path) > 64 * 1024:
+                messagebox.showerror("Invalid OAuth JSON", "File too large.")
+                return
             with open(path, "r", encoding="utf-8") as f:
-                self.cloud_sync.set_client_config_json(f.read())
+                raw = f.read()
+            parsed = _json.loads(raw)
+            if not isinstance(parsed, dict) or ("installed" not in parsed and "web" not in parsed):
+                messagebox.showerror("Invalid OAuth JSON", "Invalid OAuth JSON file.")
+                return
+            self.cloud_sync.set_client_config_json(raw)
             messagebox.showinfo("OAuth Config Loaded", "Google OAuth credentials encrypted and saved.")
         except Exception as exc:
-            messagebox.showerror("Invalid OAuth JSON", str(exc))
+            logger.error("Failed loading OAuth JSON: %s", exc)
+            messagebox.showerror("Invalid OAuth JSON", "Invalid OAuth JSON file.")
 
     def _toggle_gdrive(self) -> None:
         if self.cloud_sync.is_connected():
@@ -2575,6 +2657,8 @@ class SettingsDialog(_BaseModal):
     def _connect_gemini(self) -> None:
         key = self.api_entry.get().strip()
         if not key:
+            if getattr(self, "_has_saved_key", False):
+                return
             self.gem_status_lbl.configure(text="🔴 Not connected")
             messagebox.showwarning("Gemini API", "Please enter a Gemini API key.")
             return
@@ -2587,6 +2671,11 @@ class SettingsDialog(_BaseModal):
                     return
                 self.gem_connect_btn.configure(state="normal")
                 if ok:
+                    self._has_saved_key = True
+                    self.api_entry.delete(0, "end")
+                    self.api_entry.configure(
+                        placeholder_text="••••••••  (key saved - type a new one to replace)"
+                    )
                     self.gem_status_lbl.configure(text="🟢 Connected")
                 else:
                     self.gem_status_lbl.configure(text="🔴 Invalid key")
@@ -2631,6 +2720,7 @@ class SettingsDialog(_BaseModal):
                 "auto_save_enabled": self.autosave_var.get(),
                 "auto_save_interval_min": asave_m,
                 "auto_sync_enabled": self.autosync_var.get(),
+                "allow_external_services": self.allow_ext_var.get(),
             }
         )
         self.on_applied()

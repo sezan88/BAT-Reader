@@ -1,6 +1,18 @@
-# PDF Studio (`doom-pdf-reader`)
+# BAT Reader
+
+Built by sezan88
+License: AGPL-3.0
 
 A full-featured, dark-mode-first desktop PDF reader and editor built with Python, CustomTkinter, PyMuPDF, and `pypdf`.
+
+## Download
+
+Get the latest Windows build from the [Releases page](https://github.com/sezan88/BAT-Reader/releases).
+
+- **Requirements:** Windows 10 or 11, 64-bit.
+- **How to run:** Unzip the downloaded folder and open `BATReader.exe`.
+- **Beta warning:** This is a beta release (`v0.1.1-beta.1`) for testing only. It may contain bugs — back up your PDFs before testing.
+- **Feedback:** Report bugs on the Issues page.
 
 ## Features
 

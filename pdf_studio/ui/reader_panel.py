@@ -12,12 +12,13 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import customtkinter as ctk
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageColor, ImageDraw, ImageTk
 
 from core.annotations import (
     AnyAnnotation,
     HighlightAnnot,
     ImageAnnot,
+    MAX_IMAGE_PIXELS,
     PenStrokeAnnot,
     ShapeAnnot,
     StickyNoteAnnot,
@@ -117,6 +118,9 @@ class ReaderPanel(ctk.CTkFrame):
         self._drag_start_pdf: Tuple[float, float] = (0.0, 0.0)
         self._drag_start_canvas: Tuple[float, float] = (0.0, 0.0)
         self._temp_canvas_item: Optional[int] = None
+        self._live_hl_photo: Optional[ImageTk.PhotoImage] = None
+        self._live_hl_size: Tuple[int, int] = (0, 0)
+        self._live_hl_last_ts: float = 0.0
         self._pen_points_pdf: List[Tuple[float, float]] = []
         self._eraser_dirty: bool = False
         self._selected_annot_id: Optional[str] = None
@@ -326,7 +330,52 @@ class ReaderPanel(ctk.CTkFrame):
         if self.doc and self.current_page > 0:
             self.goto_page(self.current_page - 1)
 
-    def set_zoom(self, new_zoom: float, smooth: bool = False, _from_fit: bool = False) -> None:
+    def _capture_view_anchor(self, focus_xy: Optional[Tuple[int, int]] = None):
+        """Remember which PDF point sits under the focus point (viewport centre, or the mouse)."""
+        if self.doc is None or not self._page_layouts:
+            return None
+        vw = max(1, self.canvas.winfo_width())
+        vh = max(1, self.canvas.winfo_height())
+        fx, fy = focus_xy if focus_xy is not None else (vw // 2, vh // 2)
+        cx = self.canvas.canvasx(fx)
+        cy = self.canvas.canvasy(fy)
+        best = len(self._page_layouts) - 1
+        for pno, (ox, oy, pw, ph) in enumerate(self._page_layouts):
+            if cy < oy + ph:
+                best = pno
+                break
+        ox, oy, _pw, _ph = self._page_layouts[best]
+        z = max(0.01, self.zoom)
+        return (best, (cy - oy) / z, (cx - ox) / z, fx, fy)
+
+    def _restore_view_anchor(self, anchor) -> None:
+        if anchor is None or not self._page_layouts:
+            return
+        best, y_pdf, x_pdf, fx, fy = anchor
+        if not (0 <= best < len(self._page_layouts)):
+            return
+        ox, oy, _pw, _ph = self._page_layouts[best]
+        vh = max(1, self.canvas.winfo_height())
+        target_y = oy + y_pdf * self.zoom - fy
+        max_y = max(0.0, float(self._total_scroll_h - vh))
+        target_y = max(0.0, min(max_y, target_y))
+        self.canvas.yview_moveto(target_y / max(1, self._total_scroll_h))
+        try:
+            region = [float(v) for v in str(self.canvas.cget("scrollregion")).split()]
+            reg_w = max(1.0, region[2] - region[0])
+        except Exception:
+            reg_w = 0.0
+        vw = max(1, self.canvas.winfo_width())
+        if reg_w > vw:
+            target_x = ox + x_pdf * self.zoom - fx
+            target_x = max(0.0, min(reg_w - vw, target_x))
+            self.canvas.xview_moveto(target_x / reg_w)
+        try:
+            self._clamp_xview()
+        except Exception:
+            pass
+
+    def set_zoom(self, new_zoom: float, smooth: bool = False, _from_fit: bool = False, focus_xy: Optional[Tuple[int, int]] = None) -> None:
         if not _from_fit:
             self.fit_width_active = False
         clamped = round(max(0.5, min(4.0, new_zoom)), 2)
@@ -337,10 +386,12 @@ class ReaderPanel(ctk.CTkFrame):
             self._prof_zoom_t0 = time.perf_counter()
             self._prof_crisp_logged = False
         anchor_page = self.current_page
+        self._scroll_target_px = None
+        anchor = self._capture_view_anchor(focus_xy)
         self.zoom = clamped
-        self._after_zoom_changed(anchor_page)
+        self._after_zoom_changed(anchor_page, anchor)
 
-    def _after_zoom_changed(self, anchor_page: int) -> None:
+    def _after_zoom_changed(self, anchor_page: int, anchor=None) -> None:
         if self._zoom_render_job is not None:
             try:
                 self.after_cancel(self._zoom_render_job)
@@ -353,7 +404,10 @@ class ReaderPanel(ctk.CTkFrame):
         t_lay0 = time.perf_counter()
         self._rebuild_layout()
         t_lay_ms = (time.perf_counter() - t_lay0) * 1000.0
-        self._scroll_to_page_offset(anchor_page)
+        if anchor is not None:
+            self._restore_view_anchor(anchor)
+        else:
+            self._scroll_to_page_offset(anchor_page)
         t_red0 = time.perf_counter()
         self.redraw_canvas(skip_render=True)
         t_red_ms = (time.perf_counter() - t_red0) * 1000.0
@@ -1451,24 +1505,26 @@ class ReaderPanel(ctk.CTkFrame):
             return
 
         if self._drag_mode == "draw_highlight":
-            if self._temp_canvas_item:
-                self.canvas.delete(self._temp_canvas_item)
+            now = time.monotonic()
+            if now - self._live_hl_last_ts < 0.012:
+                return
+            self._live_hl_last_ts = now
             sx, sy = self._drag_start_canvas
+            x0, x1 = (sx, cx) if sx <= cx else (cx, sx)
+            y0, y1 = (sy, cy) if sy <= cy else (cy, sy)
+            w = max(1, min(2500, int(x1 - x0)))
+            h = max(1, min(2500, int(y1 - y0)))
+            color = self.tool_state.highlight_color
             op = clamp_highlight_opacity(self.tool_state.highlight_opacity)
-            stipple = (
-                "gray12" if op <= 0.18
-                else "gray25" if op <= 0.37
-                else "gray50" if op <= 0.62
-                else "gray75"
-            )
-            self._temp_canvas_item = self.canvas.create_rectangle(
-                sx, sy, cx, cy,
-                fill=self.tool_state.highlight_color,
-                stipple=stipple,
-                outline=self.tool_state.highlight_color,
-                width=2,
-                dash=(3, 2),
-            )
+            if (w, h) != self._live_hl_size or self._live_hl_photo is None:
+                r, g, b = ImageColor.getrgb(color)
+                self._live_hl_photo = ImageTk.PhotoImage(
+                    Image.new("RGBA", (w, h), (r, g, b, int(255 * op))), master=self.canvas
+                )
+                self._live_hl_size = (w, h)
+            self.canvas.delete("live_hl")
+            self.canvas.create_image(x0, y0, anchor="nw", image=self._live_hl_photo, tags="live_hl")
+            self.canvas.create_rectangle(x0, y0, x1, y1, outline=color, width=1, tags="live_hl")
             return
 
         if self._drag_mode == "draw_pen":
@@ -1525,6 +1581,9 @@ class ReaderPanel(ctk.CTkFrame):
                 )
 
     def _on_mouse_up(self, event: tk.Event) -> None:
+        self.canvas.delete("live_hl")
+        self._live_hl_photo = None
+        self._live_hl_size = (0, 0)
         if self.doc is None or not self._drag_mode:
             return
         mode = self._drag_mode
@@ -1724,6 +1783,12 @@ class ReaderPanel(ctk.CTkFrame):
             return
         with Image.open(io.BytesIO(img_bytes)) as pil:
             iw, ih = pil.size
+        if iw * ih > MAX_IMAGE_PIXELS:
+            messagebox.showwarning(
+                "Image too large",
+                "This image has too many pixels. Please resize it first.",
+            )
+            return
         pw, ph = self.doc.get_page_size(self.current_page)
         max_w = pw * 0.55
         max_h = ph * 0.55
@@ -1738,7 +1803,11 @@ class ReaderPanel(ctk.CTkFrame):
             height=h,
             image_bytes=img_bytes,
         )
-        self.doc.annotations.add(annot)
+        try:
+            self.doc.annotations.add(annot)
+        except ValueError as exc:
+            messagebox.showwarning("Image not added", str(exc))
+            return
         self._selected_annot_id = annot.id
         self.doc.push_undo_state()
         self.redraw_canvas()
@@ -1966,9 +2035,10 @@ class ReaderPanel(ctk.CTkFrame):
             return
         self._smooth_scroll_by(-(event.delta / 120.0) * WHEEL_PX_PER_NOTCH)
 
-    def _on_ctrl_mousewheel(self, event: tk.Event) -> None:
+    def _on_ctrl_mousewheel(self, event: tk.Event) -> str:
         step = 0.1 if event.delta > 0 else -0.1
-        self.set_zoom(self.zoom + step, smooth=False)
+        self.set_zoom(self.zoom + step, smooth=False, focus_xy=(event.x, event.y))
+        return "break"
 
     def copy_selected_text(self) -> bool:
         if not self._selected_text:

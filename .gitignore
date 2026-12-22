@@ -26,4 +26,12 @@ Thumbs.db
 build/
 dist/
 *.spec
+*.exe
+*.zip
+*.pyc
+.build_venv/
+.env
+client_secret*.json
+client_secrets*.json
+secrets.*
 

@@ -175,9 +175,22 @@ class Toolbar(ctk.CTkFrame):
 
         # View group
         self._make_btn(p, "−", "Zoom Out (Ctrl+-)", self.cb["zoom_out"], width=28, key="zoom_out")
-        self.zoom_btn = self._make_btn(
-            p, "100%", "Reset Zoom to 100%", self.cb["zoom_reset"], width=48, key="zoom_reset"
+        self._zoom_editing = False
+        self._last_zoom_value = 1.0
+        self.zoom_var = tk.StringVar(value="100%")
+        self.zoom_entry = ctk.CTkEntry(
+            p, width=60, height=28, textvariable=self.zoom_var, justify="center",
+            fg_color=COLORS["surface"], border_color=COLORS["border"], border_width=1,
+            text_color=COLORS["text_primary"], font=font_body(),
         )
+        self.zoom_entry.pack(side="left", padx=2)
+        self.zoom_entry.bind("<Return>", self._on_zoom_entry_commit)
+        self.zoom_entry.bind("<KP_Enter>", self._on_zoom_entry_commit)
+        self.zoom_entry.bind("<FocusIn>", self._on_zoom_entry_focus_in)
+        self.zoom_entry.bind("<FocusOut>", self._on_zoom_entry_revert)
+        self.zoom_entry.bind("<Escape>", self._on_zoom_entry_revert)
+        self.zoom_entry.bind("<Double-Button-1>", lambda _e: self.cb["zoom_reset"]())
+        CTkTooltip(self.zoom_entry, "Type a zoom % (50-400) and press Enter. Double-click: reset to 100%")
         self._make_btn(p, "+", "Zoom In (Ctrl++)", self.cb["zoom_in"], width=28, key="zoom_in")
         self.mode_btn = self._make_btn(
             p, "Dark", "Cycle Reading Mode (Dark / Sepia / Light)", self.cb["cycle_mode"], width=74, key="mode"
@@ -276,8 +289,32 @@ class Toolbar(ctk.CTkFrame):
         finally:
             menu.grab_release()
 
+    def _on_zoom_entry_focus_in(self, _e=None) -> None:
+        self._zoom_editing = True
+        self.zoom_entry.after(10, lambda: self.zoom_entry.select_range(0, "end"))
+
+    def _on_zoom_entry_revert(self, _e=None) -> None:
+        self._zoom_editing = False
+        self.update_zoom_label(self._last_zoom_value)
+
+    def _on_zoom_entry_commit(self, _e=None) -> str:
+        raw = self.zoom_var.get().strip().replace("%", "").replace(",", ".")
+        self._zoom_editing = False
+        try:
+            pct = float(raw)
+        except ValueError:
+            self.update_zoom_label(self._last_zoom_value)
+            return "break"
+        pct = max(50.0, min(400.0, pct))
+        self.cb["zoom_set"](pct)
+        self.winfo_toplevel().focus_set()
+        return "break"
+
     def update_zoom_label(self, zoom: float) -> None:
-        self.zoom_btn.configure(text=f"{int(round(zoom * 100))}%")
+        self._last_zoom_value = zoom
+        if getattr(self, "_zoom_editing", False):
+            return
+        self.zoom_var.set(f"{int(round(zoom * 100))}%")
 
     def update_mode_label(self, mode: str) -> None:
         labels = {"dark": "Dark", "sepia": "Sepia", "light": "Light"}
@@ -313,7 +350,6 @@ class Toolbar(ctk.CTkFrame):
                 "export_img",
                 "search",
                 "zoom_out",
-                "zoom_reset",
                 "zoom_in",
                 "split_view",
                 "focus",
@@ -328,6 +364,8 @@ class Toolbar(ctk.CTkFrame):
                         state=state_doc,
                         text_color=COLORS["text_primary"] if has_doc else COLORS["text_disabled"],
                     )
+            if hasattr(self, "zoom_entry"):
+                self.zoom_entry.configure(state=state_doc)
             for btn in self._tool_buttons.values():
                 btn.configure(
                     state=state_doc,

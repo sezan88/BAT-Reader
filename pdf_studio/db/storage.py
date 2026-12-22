@@ -21,6 +21,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "auto_save_enabled": True,
     "auto_save_interval_min": 5,
     "auto_sync_enabled": False,
+    "allow_external_services": False,
     "font_family": "Inter",
     "font_size": 13,
 }
@@ -42,6 +43,16 @@ class StorageManager:
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+        try:
+            os.chmod(self.db_path, 0o600)
+        except Exception:
+            pass
+        try:
+            from core.security import _restrict_win_acl
+
+            _restrict_win_acl(self.db_path, is_dir=False)
+        except Exception:
+            pass
 
     def _init_schema(self) -> None:
         with self._lock:

@@ -29,11 +29,16 @@ if "--bat-fx" in sys.argv:
     raise SystemExit(_bat_fx_main())
 
 
+_USER_HOME = os.path.expanduser("~")
+
+
 class _LogSanitizeFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         try:
             msg = record.getMessage()
             sanitized = msg.replace("\r", "\\r").replace("\n", "\\n")
+            if _USER_HOME:
+                sanitized = sanitized.replace(_USER_HOME, "~")
             record.msg = sanitized
             record.args = ()
         except Exception:
@@ -50,6 +55,25 @@ def _configure_logging() -> logging.Logger:
             os.chmod(log_dir, 0o700)
         except Exception:
             pass
+        if sys.platform == "win32":
+            username = os.environ.get("USERNAME", "").strip()
+            if username:
+                try:
+                    r1 = subprocess.run(
+                        ["icacls", log_dir, "/grant:r", f"{username}:(OI)(CI)F"],
+                        check=False,
+                        capture_output=True,
+                        creationflags=0x08000000,
+                    )
+                    if r1.returncode == 0:
+                        subprocess.run(
+                            ["icacls", log_dir, "/inheritance:r"],
+                            check=False,
+                            capture_output=True,
+                            creationflags=0x08000000,
+                        )
+                except Exception:
+                    pass
     except Exception:
         pass
 
@@ -141,7 +165,8 @@ def _friendly_error_message(exc_value: BaseException) -> str:
 
 def main() -> None:
     logger = _configure_logging()
-    logger.info("Starting BATREADER...")
+    from version import VERSION
+    logger.info("Starting BATREADER v%s...", VERSION)
 
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("file", nargs="?")
@@ -235,9 +260,10 @@ def main() -> None:
             return
 
         try:
-            entry = sys.argv[0] if getattr(sys, "frozen", False) else os.path.abspath(__file__)
+            entry = os.path.abspath(__file__)
+            cmd = [sys.executable, "--splash-child"] if getattr(sys, "frozen", False) else [sys.executable, entry, "--splash-child"]
             child = subprocess.Popen(
-                [sys.executable, entry, "--splash-child"],
+                cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
                 text=True,

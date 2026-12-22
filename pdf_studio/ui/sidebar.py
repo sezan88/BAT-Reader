@@ -26,6 +26,7 @@ class RightSidebar(ctk.CTkFrame):
         on_jump_to_page: Callable[[int], None],
         on_open_settings: Callable[[], None],
         get_selected_text_cb: Optional[Callable[[], str]] = None,
+        confirm_external: Optional[Callable[[str, str], bool]] = None,
     ) -> None:
         super().__init__(
             master,
@@ -39,6 +40,7 @@ class RightSidebar(ctk.CTkFrame):
         self.get_selected_text_cb = get_selected_text_cb
         self.on_jump_to_page = on_jump_to_page
         self.on_open_settings = on_open_settings
+        self._confirm_external = confirm_external
 
         self._is_open: bool = False
         self._animating: bool = False
@@ -307,11 +309,18 @@ class RightSidebar(ctk.CTkFrame):
                 )
             self.key_banner.pack(fill="x", padx=8, pady=(8, 0))
 
+    def _allowed_to_send(self, what: str, who: str) -> bool:
+        if self._confirm_external is None:
+            return False
+        return bool(self._confirm_external(what, who))
+
     def _quick_summarize_page(self) -> None:
         text = self.get_page_text_cb()
         self.request_summary(text, is_selection=False)
 
     def _quick_explain_selection(self) -> None:
+        if not self._allowed_to_send("The selected text", "Google Gemini"):
+            return
         sel = self.get_selected_text_cb() if self.get_selected_text_cb else ""
         text = sel.strip() or self.get_page_text_cb()
         self.set_open(True)
@@ -325,6 +334,8 @@ class RightSidebar(ctk.CTkFrame):
         )
 
     def _quick_translate_bn(self) -> None:
+        if not self._allowed_to_send("The selected text", "Google Gemini"):
+            return
         text = self.get_page_text_cb()
         self.set_open(True)
         self.switch_tab("ai")
@@ -346,6 +357,8 @@ class RightSidebar(ctk.CTkFrame):
         prompt = self.prompt_box.get("1.0", "end").strip()
         if not prompt:
             return
+        if not self._allowed_to_send("Your question and the page context", "Google Gemini"):
+            return
         self.prompt_box.delete("1.0", "end")
         self._append_bubble("You", prompt, is_user=True)
 
@@ -362,6 +375,8 @@ class RightSidebar(ctk.CTkFrame):
 
     def request_summary(self, text: str, is_selection: bool) -> None:
         """Triggered by right-click 'Summarize with AI'."""
+        if not self._allowed_to_send("The page or selected text", "Google Gemini"):
+            return
         self.set_open(True)
         self.switch_tab("ai")
         label = "Summarize selected text" if is_selection else "Summarize current page"

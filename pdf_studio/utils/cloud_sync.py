@@ -83,7 +83,7 @@ class CloudSyncManager:
 
                 cfg = json.loads(cfg_raw)
                 flow = InstalledAppFlow.from_client_config(cfg, DRIVE_SCOPES)
-                creds = flow.run_local_server(port=0, timeout_seconds=120)
+                creds = flow.run_local_server(host="127.0.0.1", port=0, timeout_seconds=120)
                 self.vault.save_oauth_token(creds.to_json())
                 on_success("Connected to Google Drive successfully.")
             except Exception as exc:
