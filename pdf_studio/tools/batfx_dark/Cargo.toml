@@ -1,0 +1,19 @@
+[package]
+name = "batfx_dark"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "batfx_dark"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["abi3-py310", "extension-module"] }
+rayon = "1.10"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

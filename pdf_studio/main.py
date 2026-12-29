@@ -18,16 +18,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 
-if "--splash-child" in sys.argv:
-    from ui.splash_child import main as _splash_child_main
-
-    raise SystemExit(_splash_child_main())
-
-if "--bat-fx" in sys.argv:
-    from ui.bat_fx import main as _bat_fx_main
-
-    raise SystemExit(_bat_fx_main())
-
 
 class _LogSanitizeFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
@@ -214,20 +204,12 @@ def main() -> None:
                 ),
             )
 
-    def ensure_bat_fx(target_app) -> None:
-        if getattr(target_app, "bat_fx", None) is None:
-            from ui.bat_fx import BatFXHost
-
-            target_app.bat_fx = BatFXHost(settings_getter=target_app.get_settings)
-            target_app.bat_fx.start()
-
     try:
         if not use_splash:
             from ui.app import PDFStudioApp
 
             app = PDFStudioApp()
             app.report_callback_exception = tk_callback_exception  # type: ignore[method-assign]
-            ensure_bat_fx(app)
 
             if cli_args.file:
                 _open_cli_file(app, cli_args.file)
@@ -235,15 +217,33 @@ def main() -> None:
             return
 
         try:
-            entry = sys.argv[0] if getattr(sys, "frozen", False) else os.path.abspath(__file__)
-            child = subprocess.Popen(
-                [sys.executable, entry, "--splash-child"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-                close_fds=True,
-            )
+            from ui.assets import resolve_asset
+
+            splash_exe = resolve_asset("assets", "bin", "splash.exe")
+            if splash_exe and os.path.isfile(splash_exe):
+                cmd = [splash_exe]
+                logo_path = resolve_asset("assets", "icons", "logo.png")
+                sound_path = resolve_asset("assets", "sounds", "loading.mp3")
+                if logo_path and os.path.isfile(logo_path):
+                    cmd.extend(["--logo", logo_path])
+                if sound_path and os.path.isfile(sound_path):
+                    cmd.extend(["--sound", sound_path])
+                kw = {}
+                if sys.platform == "win32":
+                    kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                child = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                    close_fds=True,
+                    **kw,
+                )
+            else:
+                logger.warning("splash.exe not found; starting without splash")
+                child = None
         except Exception as exc:
             logger.warning("Could not start splash child: %s", exc)
             child = None
@@ -270,14 +270,13 @@ def main() -> None:
             except tk.TclError:
                 return
             done = child is None or child.poll() is not None
-            if not done and (time.monotonic() - t_poll0) > 50.0:
+            if not done and (time.monotonic() - t_poll0) > 20.0:
                 try:
                     child.kill()
                 except Exception:
                     pass
                 done = True
             if done:
-                ensure_bat_fx(app)
                 app.deiconify()
                 app.lift()
                 app.focus_force()
@@ -299,11 +298,6 @@ def main() -> None:
                 pass
         _show_error_dialog("Startup Error", _friendly_error_message(exc), app=app)
     finally:
-        if app is not None and getattr(app, "bat_fx", None) is not None:
-            try:
-                app.bat_fx.stop()
-            except Exception:
-                pass
         if child is not None and child.poll() is None:
             try:
                 _send("ABORT")

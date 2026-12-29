@@ -27,3 +27,6 @@ build/
 dist/
 *.spec
 
+
+# Rust build artifacts
+target/

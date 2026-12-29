@@ -18,3 +18,34 @@ cd pdf_studio
 pip install -r requirements.txt
 python main.py
 ```
+
+## Building Native Rust Components
+
+BAT Reader uses three native Rust components on Windows (`batfx`, `splash`, and the `batfx_dark` Python extension).
+
+1. **Install Rust** (plus Visual Studio 2022 Build Tools with the C++ workload):
+   ```powershell
+   winget install --id Rustlang.Rustup -e
+   ```
+2. **Build `batfx_dark` (PyO3 dark-mode filter):**
+   ```powershell
+   python -m pip install maturin
+   cd pdf_studio\tools\batfx_dark
+   maturin build --release
+   python -m pip install --force-reinstall (Get-ChildItem target\wheels\*.whl | Select-Object -First 1).FullName
+   ```
+3. **Build `batfx.exe` and `splash.exe`:**
+   ```powershell
+   cd pdf_studio\tools\batfx
+   cargo build --release
+   Copy-Item -Force target\release\batfx.exe ..\..\assets\bin\batfx.exe
+
+   cd ..\splash
+   cargo build --release
+   Copy-Item -Force target\release\splash.exe ..\..\assets\bin\splash.exe
+   ```
+4. **Package with PyInstaller:**
+   ```powershell
+   cd pdf_studio
+   python -m PyInstaller BATReader.spec --noconfirm
+   ```

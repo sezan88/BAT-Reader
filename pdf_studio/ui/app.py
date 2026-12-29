@@ -568,6 +568,54 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         except PDFStudioError as exc:
             messagebox.showerror("Cannot Open PDF", str(exc))
 
+    def _play_bats(self) -> None:
+        try:
+            import random
+            import subprocess
+            import sys
+            import time
+
+            if sys.platform != "win32" or os.environ.get("BATREADER_NO_BATFX") == "1":
+                return
+            if not self.get_settings().get("bat_fx_enabled", True):
+                return
+            now = time.monotonic()
+            if now - getattr(self, "_last_bat_ts", 0.0) < 1.5:
+                return
+            if self.state() not in ("normal", "zoomed") or not self.winfo_viewable():
+                return
+            x = int(self.winfo_rootx())
+            y = int(self.winfo_rooty())
+            w = int(self.winfo_width())
+            h = int(self.winfo_height())
+            seed = random.randint(1, 999999999)
+
+            from ui.assets import resolve_asset
+
+            exe = resolve_asset("assets", "bin", "batfx.exe")
+            if not exe or not os.path.isfile(exe):
+                if not getattr(self, "_bat_missing_warned", False):
+                    self._bat_missing_warned = True
+                    logger.warning("batfx.exe not found; bat effect disabled")
+                return
+
+            cmd = [exe, "--x", str(x), "--y", str(y), "--w", str(w), "--h", str(h), "--seed", str(seed)]
+            sound = resolve_asset("assets", "sounds", "bat_sound.mp3")
+            if sound and os.path.isfile(sound):
+                cmd.extend(["--sound", sound])
+
+            subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000),
+            )
+            self._last_bat_ts = now
+        except Exception:
+            logger.debug("batfx launch skipped", exc_info=True)
+
     def open_pdf_file(self, path: str) -> None:
         abs_path = os.path.abspath(path)
         # Switch if already open in a tab
@@ -606,11 +654,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._tabs[tid] = tab
         self._tab_order.append(tid)
         self._activate_tab(tid)
-        if hasattr(self, "bat_fx"):
-            try:
-                self.bat_fx.play(self)
-            except Exception:
-                logger.debug("bat fx skipped", exc_info=True)
+        self._play_bats()
 
         # Save thumbnail for Recent Files in background
         def save_recent_worker() -> None:
@@ -1404,7 +1448,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             # Auto-save check
             settings = self._settings_cache
             if settings.get("auto_save_enabled", True):
-                interval_sec = max(60, int(settings.get("auto_save_interval_min", 5)) * 60)
+                interval_sec = max(60, int(settings.get("auto_save_interval_min", 2)) * 60)
                 self._autosave_counter_sec += 1
                 if self._autosave_counter_sec >= interval_sec:
                     self._autosave_counter_sec = 0
@@ -2314,7 +2358,7 @@ class SettingsDialog(_BaseModal):
             fg_color=COLORS["highlight"],
         ).pack(anchor="w", padx=12, pady=4)
         self.autosave_min = self._row_entry(
-            scroll, "Auto-Save Interval (min)", str(s.get("auto_save_interval_min", 5))
+            scroll, "Auto-Save Interval (min)", str(s.get("auto_save_interval_min", 2))
         )
 
         # Encrypted Gemini API Key

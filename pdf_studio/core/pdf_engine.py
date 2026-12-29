@@ -18,6 +18,13 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
+try:
+    import batfx_dark
+except Exception:
+    batfx_dark = None
+
+_BATFX_DARK_WARNED = False
+
 from core.annotations import (
     MAX_PAYLOAD_BYTES,
     AnnotationManager,
@@ -68,77 +75,34 @@ def apply_reading_mode(
         return img
 
     if mode == "dark":
-        orig_arr = np.asarray(img.convert("RGB"), dtype=np.float32) / 255.0
-        r, g, b = orig_arr[..., 0], orig_arr[..., 1], orig_arr[..., 2]
+        global _BATFX_DARK_WARNED
+        if batfx_dark is None or not hasattr(batfx_dark, "dark_filter"):
+            if not _BATFX_DARK_WARNED:
+                _BATFX_DARK_WARNED = True
+                logger.warning("batfx_dark module missing; returning light page")
+            return img
 
-        cmax = np.maximum(np.maximum(r, g), b)
-        cmin = np.minimum(np.minimum(r, g), b)
-        L = 0.5 * (cmax + cmin)
+        rgb_img = img.convert("RGB") if img.mode != "RGB" else img
+        w_img, h_img = rgb_img.size
 
-        # If the PDF page itself is already dark-themed (e.g. dark slides), keep it dark
-        L_sub = L[::4, ::4]
+        # Cheap [::4, ::4] sample check for already-dark median & white-point p95
+        sub = np.asarray(rgb_img, dtype=np.uint8)[::4, ::4]
+        sub_f = sub.astype(np.float32) * (1.0 / 255.0)
+        cmax_s = np.maximum(np.maximum(sub_f[..., 0], sub_f[..., 1]), sub_f[..., 2])
+        cmin_s = np.minimum(np.minimum(sub_f[..., 0], sub_f[..., 1]), sub_f[..., 2])
+        L_sub = 0.5 * (cmax_s + cmin_s)
+
         if float(np.median(L_sub)) < 0.38:
-            dimmed = np.clip(orig_arr * 0.90 + (12.0 / 255.0) * 0.10, 0.0, 1.0)
-            return Image.fromarray((dimmed * 255.0).astype(np.uint8), mode="RGB")
-
-        # Adaptive paper white-point normalization (handles off-white / scanned pages)
-        p95 = float(np.percentile(L_sub, 95))
-        if 0.72 < p95 < 0.995:
-            rgb = np.clip(orig_arr * (1.0 / p95), 0.0, 1.0)
-            r, g, b = rgb[..., 0], rgb[..., 1], rgb[..., 2]
-            cmax = np.maximum(np.maximum(r, g), b)
-            cmin = np.minimum(np.minimum(r, g), b)
-            L = 0.5 * (cmax + cmin)
+            dark_mode_i = 0
+            white_scale = 1.0
         else:
-            rgb = orig_arr
+            dark_mode_i = 1
+            p95 = float(np.percentile(L_sub, 95))
+            white_scale = (1.0 / p95) if (0.72 < p95 < 0.995) else 1.0
 
-        delta = cmax - cmin
-
-        # Invert HSL lightness while preserving exact hue (blue stays blue, red stays red)
-        L_inv = np.clip((1.0 - L - 0.03) / 0.97, 0.0, 1.0)
-        np.power(L_inv, 0.78, out=L_inv)
-
-        eps = 1e-6
-        denom_old = np.where(L <= 0.5, 2.0 * L, 2.0 * (1.0 - L))
-        S = np.where(delta > eps, delta / np.maximum(denom_old, eps), 0.0)
-        S = np.clip(S * 0.90, 0.0, 1.0)
-
-        denom_new = np.where(L_inv <= 0.5, 2.0 * L_inv, 2.0 * (1.0 - L_inv))
-        new_delta = S * denom_new
-        ratio = np.where(delta > eps, new_delta / np.maximum(delta, eps), 0.0)
-
-        nr = np.clip(L_inv + (r - L) * ratio, 0.0, 1.0)
-        ng = np.clip(L_inv + (g - L) * ratio, 0.0, 1.0)
-        nb = np.clip(L_inv + (b - L) * ratio, 0.0, 1.0)
-
-        # Map [0..1] onto soothing #1e1e2e paper and crisp glare-free #e8eaf2 ink
-        bg = np.array([30.0 / 255.0, 30.0 / 255.0, 46.0 / 255.0], dtype=np.float32)
-        fg = np.array([232.0 / 255.0, 234.0 / 255.0, 242.0 / 255.0], dtype=np.float32)
-        out = bg + np.stack([nr, ng, nb], axis=-1) * (fg - bg)
-
-        # Preserve natural colors of embedded photographs (non-white-background figures)
-        if photo_boxes_px:
-            h_img, w_img = out.shape[:2]
-            for x0, y0, x1, y1 in photo_boxes_px:
-                x0c, y0c = max(0, x0), max(0, y0)
-                x1c, y1c = min(w_img, x1), min(h_img, y1)
-                if x1c - x0c < 16 or y1c - y0c < 16:
-                    continue
-                crop_l = L[y0c:y1c, x0c:x1c]
-                white_frac = float(np.mean(crop_l > 0.88))
-                if white_frac < 0.35:
-                    crop_delta = delta[y0c:y1c, x0c:x1c]
-                    neutral_white = (
-                        np.clip((crop_l - 0.78) / 0.14, 0.0, 1.0)
-                        * np.clip(1.0 - crop_delta / 0.15, 0.0, 1.0)
-                    )[..., np.newaxis]
-                    photo_rgb = np.clip(orig_arr[y0c:y1c, x0c:x1c] * 0.88, 0.0, 1.0)
-                    out[y0c:y1c, x0c:x1c] = (
-                        out[y0c:y1c, x0c:x1c] * neutral_white
-                        + photo_rgb * (1.0 - neutral_white)
-                    )
-
-        return Image.fromarray(np.clip(out * 255.0, 0, 255).astype(np.uint8), mode="RGB")
+        boxes = [(int(a), int(b), int(c), int(d)) for a, b, c, d in photo_boxes_px] if photo_boxes_px else []
+        res = batfx_dark.dark_filter(rgb_img.tobytes(), w_img, h_img, dark_mode_i, white_scale, boxes)
+        return Image.frombytes("RGB", (w_img, h_img), res)
 
     if mode == "sepia":
         # Warm #f4ecd8 (244, 236, 216) paper tone

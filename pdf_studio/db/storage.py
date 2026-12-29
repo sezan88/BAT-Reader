@@ -19,7 +19,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "pomodoro_short_min": 5,
     "pomodoro_long_min": 15,
     "auto_save_enabled": True,
-    "auto_save_interval_min": 5,
+    "auto_save_interval_min": 2,
     "auto_sync_enabled": False,
     "font_family": "Inter",
     "font_size": 13,
