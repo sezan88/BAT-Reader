@@ -27,7 +27,7 @@ from core.annotations import (
 )
 from core.pdf_engine import DocumentClosedError, PDFDocumentWrapper
 from ui.themes import COLORS, font_body, font_label, resolve_tool_cursor
-from ui.highlight_blend import apply_highlight_multiply
+from ui.highlight_blend import apply_highlights_multiply
 from ui.toolbar import ToolState, clamp_highlight_opacity
 
 logger = logging.getLogger("pdf_studio.reader_panel")
@@ -247,7 +247,7 @@ class ReaderPanel(ctk.CTkFrame):
         self,
         doc: Optional[PDFDocumentWrapper],
         page_num: int = 0,
-        zoom: float = 2.5,
+        zoom: float = 1.5,
         reading_mode: str = "dark",
     ) -> None:
         self._close_inline_editor(commit=False)
@@ -570,22 +570,26 @@ class ReaderPanel(ctk.CTkFrame):
                         except RuntimeError:
                             pass
                     if words is None and gen == self._render_gen and not doc.is_closed:
-                        t_w0 = time.perf_counter()
-                        computed_words = doc.get_word_boxes(p)
-                        t_w_ms = (time.perf_counter() - t_w0) * 1000.0
-                        if PROFILE_ZOOM:
-                            logger.info(
-                                "PROFILE_ZOOM: p.%s render_page=%.1fms get_word_boxes=%.1fms",
-                                p + 1, t_r_ms, t_w_ms,
-                            )
-                        if gen == self._render_gen:
+                        def _text_worker(pno=p, g=gen) -> None:
                             try:
-                                self.after(
-                                    0,
-                                    lambda pno=p, w=computed_words, g=gen: self._store_word_boxes(pno, w, g),
-                                )
-                            except RuntimeError:
+                                if g != self._render_gen or doc.is_closed:
+                                    return
+                                computed_words = doc.get_word_boxes(pno)
+                                if g == self._render_gen:
+                                    try:
+                                        self.after(
+                                            0,
+                                            lambda pn=pno, w=computed_words, gg=g: self._store_word_boxes(pn, w, gg),
+                                        )
+                                    except RuntimeError:
+                                        pass
+                            except Exception:
                                 pass
+
+                        if not hasattr(self, "_text_executor"):
+                            from concurrent.futures import ThreadPoolExecutor
+                            self._text_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="PDFText")
+                        self._text_executor.submit(_text_worker)
                     elif PROFILE_ZOOM:
                         logger.info("PROFILE_ZOOM: p.%s render_page=%.1fms get_word_boxes=cached", p + 1, t_r_ms)
                 except DocumentClosedError:
@@ -912,13 +916,17 @@ class ReaderPanel(ctk.CTkFrame):
                 self._drawn_rendered.add(pno)
                 if use_multiply:
                     page_copy = entry[0].copy()
-                    for item in annots:
-                        if isinstance(item, HighlightAnnot):
-                            rects_px = [
-                                (r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom)
-                                for r in item.rects
-                            ]
-                            apply_highlight_multiply(page_copy, rects_px, item.color, item.opacity)
+                    hl_groups = [
+                        (
+                            [(r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom) for r in item.rects],
+                            item.color,
+                            item.opacity,
+                        )
+                        for item in annots
+                        if isinstance(item, HighlightAnnot)
+                    ]
+                    if hl_groups:
+                        apply_highlights_multiply(page_copy, hl_groups)
                     hl_tk = ImageTk.PhotoImage(page_copy)
                     self._preview_photos.append(hl_tk)
                     self.canvas.create_image(ox, oy, anchor="nw", image=hl_tk, tags=("page", f"p_{pno}"))
@@ -966,63 +974,65 @@ class ReaderPanel(ctk.CTkFrame):
             )
 
             if has_search or has_sel or has_tts or has_alpha_annot:
-                overlay = Image.new("RGBA", (max(1, pw), max(1, ph)), (0, 0, 0, 0))
-                odraw = ImageDraw.Draw(overlay, "RGBA")
+                ops: List[Tuple[int, float, float, float, float, int, int, int, int]] = []
 
                 for idx, (m_pno, r) in enumerate(self._search_matches):
                     if m_pno != pno:
                         continue
                     is_active = idx == self._search_index
-                    fill = (255, 152, 0, 130) if is_active else (255, 235, 59, 110)
-                    odraw.rectangle(
-                        [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                        fill=fill,
-                    )
+                    fr, fg, fb, fa = (255, 152, 0, 130) if is_active else (255, 235, 59, 110)
+                    ops.append((0, r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom, fr, fg, fb, fa))
 
                 if has_sel:
                     for r in self._selected_word_rects:
-                        odraw.rectangle(
-                            [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                            fill=(66, 165, 245, 95),
-                        )
+                        ops.append((0, r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom, 66, 165, 245, 95))
 
                 if has_tts:
                     for r in self._tts_rects:
-                        odraw.rectangle(
-                            [r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom],
-                            fill=(233, 69, 96, 85),
-                        )
+                        ops.append((0, r[0] * self.zoom, r[1] * self.zoom, r[2] * self.zoom, r[3] * self.zoom, 233, 69, 96, 85))
 
                 for item in annots:
                     if isinstance(item, HighlightAnnot) and not use_multiply:
-                        rgba = hex_to_rgba_int(item.color, item.opacity)
+                        fr, fg, fb, fa = hex_to_rgba_int(item.color, item.opacity)
                         for r in item.rects:
-                            odraw.rectangle(
-                                [
-                                    min(r[0], r[2]) * self.zoom,
-                                    min(r[1], r[3]) * self.zoom,
-                                    max(r[0], r[2]) * self.zoom,
-                                    max(r[1], r[3]) * self.zoom,
-                                ],
-                                fill=rgba,
-                            )
+                            ops.append((
+                                0,
+                                min(r[0], r[2]) * self.zoom,
+                                min(r[1], r[3]) * self.zoom,
+                                max(r[0], r[2]) * self.zoom,
+                                max(r[1], r[3]) * self.zoom,
+                                fr, fg, fb, fa,
+                            ))
                     elif isinstance(item, ShapeAnnot) and item.fill_color and item.fill_opacity > 0.01:
                         if item.shape_type in ("rect", "ellipse"):
-                            rgba = hex_to_rgba_int(item.fill_color, item.fill_opacity)
-                            box = [
+                            fr, fg, fb, fa = hex_to_rgba_int(item.fill_color, item.fill_opacity)
+                            kind = 0 if item.shape_type == "rect" else 1
+                            ops.append((
+                                kind,
                                 min(item.x0, item.x1) * self.zoom,
                                 min(item.y0, item.y1) * self.zoom,
                                 max(item.x0, item.x1) * self.zoom,
                                 max(item.y0, item.y1) * self.zoom,
-                            ]
-                            if item.shape_type == "rect":
-                                odraw.rectangle(box, fill=rgba)
-                            else:
-                                odraw.ellipse(box, fill=rgba)
+                                fr, fg, fb, fa,
+                            ))
 
-                o_photo = ImageTk.PhotoImage(overlay)
-                self._overlay_photos[pno] = o_photo
-                self.canvas.create_image(ox, oy, anchor="nw", image=o_photo, tags="overlay")
+                if ops:
+                    try:
+                        import batfx_dark as _bd
+                    except Exception:
+                        _bd = None
+                    if _bd is None or not hasattr(_bd, "paint_overlay"):
+                        if not getattr(self, "_overlay_missing_warned", False):
+                            self._overlay_missing_warned = True
+                            logger.warning("batfx_dark.paint_overlay missing; skipping overlay")
+                    else:
+                        ov_res = _bd.paint_overlay(max(1, pw), max(1, ph), ops)
+                        if ov_res is not None:
+                            obx, oby, obw, obh, obytes = ov_res
+                            ov_img = Image.frombytes("RGBA", (obw, obh), obytes)
+                            o_photo = ImageTk.PhotoImage(ov_img)
+                            self._overlay_photos[pno] = o_photo
+                            self.canvas.create_image(ox + obx, oy + oby, anchor="nw", image=o_photo, tags="overlay")
 
             for item in annots:
                 self._draw_annotation_item(item)
@@ -1032,8 +1042,56 @@ class ReaderPanel(ctk.CTkFrame):
                 if sel and sel.page == pno:
                     self._draw_selection_handles(sel)
 
+        if self._drag_mode == "select_text":
+            self._draw_live_selection()
+
         if not skip_render:
             self._queue_missing_visible_pages(vis_pages)
+
+    def _draw_live_selection(self) -> None:
+        self.canvas.delete("sel_live")
+        pno = self._selected_word_page
+        if pno is None or not self._selected_word_rects:
+            return
+        if not (0 <= pno < len(self._page_layouts)):
+            return
+        ox, oy, _, _ = self._page_layouts[pno]
+        z = self.zoom
+        for wx0, wy0, wx1, wy1 in self._selected_word_rects:
+            self.canvas.create_rectangle(
+                ox + wx0 * z,
+                oy + wy0 * z,
+                ox + wx1 * z,
+                oy + wy1 * z,
+                fill="#42a5f5",
+                stipple="gray50",
+                outline="#42a5f5",
+                width=1,
+                tags="sel_live",
+            )
+        self.canvas.tag_raise("sel_live")
+
+    def _flush_live_selection(self, draw: bool = True) -> None:
+        self._sel_live_job = None
+        pending = getattr(self, "_sel_live_pending", None)
+        self._sel_live_pending = None
+        if pending is None:
+            return
+        pno, px, py = pending
+        words = self._word_boxes_cache.get(pno, [])
+        x0, y0 = min(self._drag_start_pdf[0], px), min(self._drag_start_pdf[1], py)
+        x1, y1 = max(self._drag_start_pdf[0], px), max(self._drag_start_pdf[1], py)
+        chosen_rects = []
+        chosen_words = []
+        for wx0, wy0, wx1, wy1, word in words:
+            if wx1 >= x0 and wx0 <= x1 and wy1 >= y0 and wy0 <= y1:
+                chosen_rects.append((wx0, wy0, wx1, wy1))
+                chosen_words.append(word)
+        self._selected_word_page = pno
+        self._selected_word_rects = chosen_rects
+        self._selected_text = " ".join(chosen_words)
+        if draw:
+            self._draw_live_selection()
 
     def _draw_annotation_item(self, item: AnyAnnotation) -> None:
         z = self.zoom
@@ -1355,19 +1413,11 @@ class ReaderPanel(ctk.CTkFrame):
             return
 
         if self._drag_mode == "select_text":
-            words = self._word_boxes_cache.get(pno, [])
-            x0, y0 = min(self._drag_start_pdf[0], px), min(self._drag_start_pdf[1], py)
-            x1, y1 = max(self._drag_start_pdf[0], px), max(self._drag_start_pdf[1], py)
-            chosen_rects = []
-            chosen_words = []
-            for wx0, wy0, wx1, wy1, word in words:
-                if wx1 >= x0 and wx0 <= x1 and wy1 >= y0 and wy0 <= y1:
-                    chosen_rects.append((wx0, wy0, wx1, wy1))
-                    chosen_words.append(word)
-            self._selected_word_page = pno
-            self._selected_word_rects = chosen_rects
-            self._selected_text = " ".join(chosen_words)
-            self.redraw_canvas()
+            self._sel_live_pending = (pno, px, py)
+            if getattr(self, "_sel_live_job", None) is None:
+                # Draw the first update immediately, then throttle later updates
+                self._flush_live_selection(draw=True)
+                self._sel_live_job = self.after(16, self._flush_live_selection)
             return
 
         if self._drag_mode == "draw_highlight":
@@ -1455,6 +1505,20 @@ class ReaderPanel(ctk.CTkFrame):
 
         pno = self._interact_page
         px, py = self._canvas_to_pdf_for_page(event.x, event.y, pno)
+
+        if mode == "select_text":
+            job = getattr(self, "_sel_live_job", None)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+                self._sel_live_job = None
+            if getattr(self, "_sel_live_pending", None) is not None:
+                self._flush_live_selection(draw=False)
+            self.canvas.delete("sel_live")
+            self.redraw_canvas()
+            return
 
         if mode in ("move_annot", "resize_annot"):
             self.doc.annotations.dirty = True

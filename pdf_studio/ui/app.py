@@ -182,12 +182,26 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     # Main Layout Construction
     # ------------------------------------------------------------------
     def _build_layout(self) -> None:
-        # 1. Tab bar
+        # 1. Chrome-style merged title bar + tab row
         self.tab_bar = ctk.CTkFrame(
-            self, fg_color=COLORS["bg"], height=36, corner_radius=0
+            self, fg_color=COLORS["bg"], height=38, corner_radius=0
         )
         self.tab_bar.pack(fill="x")
         self.tab_bar.pack_propagate(False)
+
+        # Small logo on far left (no "BAT READER" text)
+        try:
+            from ui.assets import resolve_asset
+
+            _logo_path = resolve_asset("assets", "icons", "logo.png")
+            if _logo_path:
+                _logo_im = Image.open(_logo_path).convert("RGBA").resize((20, 20), Image.Resampling.LANCZOS)
+                self._titlebar_logo = ImageTk.PhotoImage(_logo_im, master=self)
+                _logo_lbl = tk.Label(self.tab_bar, image=self._titlebar_logo, bg=COLORS["bg"], bd=0)
+                _logo_lbl._is_drag_area = True  # type: ignore[attr-defined]
+                _logo_lbl.pack(side="left", padx=(10, 4))
+        except Exception:
+            pass
 
         self.tabs_canvas = tk.Canvas(
             self.tab_bar,
@@ -195,7 +209,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             bg=COLORS["bg"],
             highlightthickness=0,
         )
-        self.tabs_canvas.pack(side="left", fill="both", expand=True, padx=4, pady=2)
+        self.tabs_canvas._is_drag_area = True  # type: ignore[attr-defined]
+        self.tabs_canvas.pack(side="left", fill="both", expand=True, padx=4, pady=3)
 
         self.tabs_inner = ctk.CTkFrame(self.tabs_canvas, fg_color="transparent")
         self.tabs_canvas_window = self.tabs_canvas.create_window(
@@ -212,9 +227,52 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self.tabs_canvas.bind("<MouseWheel>", _on_tabs_scroll)
 
+        # Caption buttons (far right) when custom titlebar is active
+        self._caption_btns = None
+        self._custom_titlebar = None
+        if os.environ.get("BATREADER_NATIVE_TITLEBAR") != "1":
+            try:
+                from ui.custom_titlebar import CaptionButtons, CustomTitlebar
+
+                def _toggle_max() -> None:
+                    if self.state() == "zoomed":
+                        self.state("normal")
+                    else:
+                        self.state("zoomed")
+                    if self._caption_btns is not None:
+                        self._caption_btns.update_max_icon(self.state() == "zoomed")
+
+                self._caption_btns = CaptionButtons(
+                    self.tab_bar,
+                    on_minimize=self.iconify,
+                    on_toggle_max=_toggle_max,
+                    on_close=self._on_app_close,
+                )
+                self._caption_btns.pack(side="right", fill="y")
+                self._custom_titlebar = CustomTitlebar(
+                    self, self.tab_bar, max_btn_widget=self._caption_btns.max_btn
+                )
+                if not self._custom_titlebar.install():
+                    self._caption_btns.destroy()
+                    self._caption_btns = None
+                    self._custom_titlebar = None
+                else:
+                    self._custom_titlebar.bind_drag(self.tab_bar)
+                    self._custom_titlebar.bind_drag(self.tabs_canvas)
+                    if "_logo_lbl" in locals():
+                        self._custom_titlebar.bind_drag(_logo_lbl)
+            except Exception:
+                logger.warning("Custom titlebar setup failed; using native frame", exc_info=True)
+                self._caption_btns = None
+                self._custom_titlebar = None
+
+        from ui.icons import get_icon
+
         self.home_tab_btn = ctk.CTkButton(
             self.tab_bar,
-            text="🏠 Home",
+            text=" Home",
+            image=get_icon("home", 16),
+            compound="left",
             width=76,
             height=26,
             fg_color=COLORS["surface"],
@@ -222,7 +280,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             font=font_body(bold=True),
             command=self._show_home_screen,
         )
-        self.home_tab_btn.pack(side="right", padx=6, pady=4)
+        self.home_tab_btn.pack(side="right", padx=6, pady=6)
 
         # 2. Top Toolbar
         callbacks: Dict[str, Callable[..., Any]] = {
@@ -617,6 +675,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             logger.debug("batfx launch skipped", exc_info=True)
 
     def open_pdf_file(self, path: str) -> None:
+        _perf = os.environ.get("BATREADER_PERF") == "1"
+        _t_open0 = time.perf_counter() if _perf else 0.0
         abs_path = os.path.abspath(path)
         # Switch if already open in a tab
         for tid, tab in self._tabs.items():
@@ -635,7 +695,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
 
         settings = self.storage.get_settings()
-        default_zoom = float(settings.get("default_zoom", 2.5))
+        default_zoom = float(settings.get("default_zoom", 1.5))
         saved_zoom = self.storage.get_saved_zoom(doc.file_hash, default_zoom=default_zoom)
         stats = self.storage.get_reading_stats(doc.file_hash)
         start_page = int(stats["last_page"]) if stats else 0
@@ -656,9 +716,14 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self._activate_tab(tid)
         self._play_bats()
 
-        # Save thumbnail for Recent Files in background
+        # Save thumbnail for Recent Files in background (delayed so initial render gets lock priority)
         def save_recent_worker() -> None:
             try:
+                import time
+
+                time.sleep(2.0)
+                if doc.is_closed:
+                    return
                 thumb = doc.render_thumbnail(0, max_width=130)
                 buf = io.BytesIO()
                 thumb.save(buf, format="PNG")
@@ -754,13 +819,12 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
             pill = ctk.CTkFrame(
                 self.tabs_inner,
-                fg_color=COLORS["accent"] if active else COLORS["panel"],
-                border_width=1,
-                border_color=COLORS["highlight"] if active else COLORS["border"],
+                fg_color=COLORS["surface"] if active else "transparent",
+                border_width=0,
                 corner_radius=6,
-                height=28,
+                height=30,
             )
-            pill.pack(side="left", padx=3)
+            pill.pack(side="left", padx=(2, 2), pady=(5, 0))
 
             lbl_btn = ctk.CTkButton(
                 pill,

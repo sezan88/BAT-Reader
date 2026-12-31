@@ -192,8 +192,294 @@ fn dark_filter<'py>(
     Ok(PyBytes::new(py, &out))
 }
 
+#[pyfunction]
+#[pyo3(signature = (rgb, width, height))]
+fn sepia_filter<'py>(
+    py: Python<'py>,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+) -> PyResult<Bound<'py, PyBytes>> {
+    if width == 0 || height == 0 {
+        return Err(PyValueError::new_err("width and height must be > 0"));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| PyValueError::new_err("image dimensions overflow"))?;
+    if pixels > MAX_PIXELS {
+        return Err(PyValueError::new_err("image exceeds 25,000,000 pixel limit"));
+    }
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or_else(|| PyValueError::new_err("image buffer size overflow"))?;
+    if rgb.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "expected {} bytes, got {}",
+            expected,
+            rgb.len()
+        )));
+    }
+
+    let out = py.allow_threads(|| -> Vec<u8> {
+        let mut out = vec![0u8; expected];
+        let row_bytes = width * 3;
+        let tr: f32 = 244.0 / 255.0;
+        let tg: f32 = 236.0 / 255.0;
+        let tb: f32 = 216.0 / 255.0;
+
+        out.par_chunks_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, out_row)| {
+                let in_row = &rgb[y * row_bytes..(y + 1) * row_bytes];
+                for x in 0..width {
+                    let i = x * 3;
+                    out_row[i] = (in_row[i] as f32 * tr).clamp(0.0, 255.0) as u8;
+                    out_row[i + 1] = (in_row[i + 1] as f32 * tg).clamp(0.0, 255.0) as u8;
+                    out_row[i + 2] = (in_row[i + 2] as f32 * tb).clamp(0.0, 255.0) as u8;
+                }
+            });
+
+        out
+    });
+
+    Ok(PyBytes::new(py, &out))
+}
+
+const MAX_OPS: usize = 20_000;
+
+#[pyfunction]
+#[pyo3(signature = (rgb, width, height, groups))]
+fn multiply_highlights<'py>(
+    py: Python<'py>,
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    groups: Vec<(Vec<(i32, i32, i32, i32)>, (u8, u8, u8), f32)>,
+) -> PyResult<Bound<'py, PyBytes>> {
+    if width == 0 || height == 0 {
+        return Err(PyValueError::new_err("width and height must be > 0"));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| PyValueError::new_err("image dimensions overflow"))?;
+    if pixels > MAX_PIXELS {
+        return Err(PyValueError::new_err("image exceeds 25,000,000 pixel limit"));
+    }
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or_else(|| PyValueError::new_err("image buffer size overflow"))?;
+    if rgb.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "expected {} bytes, got {}",
+            expected,
+            rgb.len()
+        )));
+    }
+    let mut total_rects: usize = 0;
+    for (rects, _, _) in &groups {
+        total_rects = total_rects
+            .checked_add(rects.len())
+            .ok_or_else(|| PyValueError::new_err("rect count overflow"))?;
+        if total_rects > MAX_OPS {
+            return Err(PyValueError::new_err("too many highlight rects (max 20,000)"));
+        }
+    }
+
+    let out = py.allow_threads(|| -> Vec<u8> {
+        let mut out = rgb.to_vec();
+        let row_bytes = width * 3;
+        let wi = width as i32;
+        let hi = height as i32;
+
+        for (rects, (sr, sg, sb), opacity) in groups {
+            let op = if opacity.is_finite() {
+                opacity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if op <= 0.0 {
+                continue;
+            }
+            let sr_u = sr as u32;
+            let sg_u = sg as u32;
+            let sb_u = sb as u32;
+
+            for (rx0, ry0, rx1, ry1) in rects {
+                let x0 = rx0.min(rx1).max(0).min(wi) as usize;
+                let y0 = ry0.min(ry1).max(0).min(hi) as usize;
+                let x1 = rx0.max(rx1).max(0).min(wi) as usize;
+                let y1 = ry0.max(ry1).max(0).min(hi) as usize;
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+
+                let slice_start = y0 * row_bytes;
+                let slice_end = y1 * row_bytes;
+                out[slice_start..slice_end]
+                    .par_chunks_mut(row_bytes)
+                    .for_each(|row| {
+                        for x in x0..x1 {
+                            let i = x * 3;
+                            let cr = row[i];
+                            let cg = row[i + 1];
+                            let cb = row[i + 2];
+                            let mr = ((cr as u32 * sr_u) / 255) as u8;
+                            let mg = ((cg as u32 * sg_u) / 255) as u8;
+                            let mb = ((cb as u32 * sb_u) / 255) as u8;
+                            if op >= 1.0 {
+                                row[i] = mr;
+                                row[i + 1] = mg;
+                                row[i + 2] = mb;
+                            } else {
+                                row[i] = (cr as f32 + op * (mr as f32 - cr as f32)) as u8;
+                                row[i + 1] = (cg as f32 + op * (mg as f32 - cg as f32)) as u8;
+                                row[i + 2] = (cb as f32 + op * (mb as f32 - cb as f32)) as u8;
+                            }
+                        }
+                    });
+            }
+        }
+
+        out
+    });
+
+    Ok(PyBytes::new(py, &out))
+}
+
+#[pyfunction]
+#[pyo3(signature = (width, height, ops))]
+fn paint_overlay<'py>(
+    py: Python<'py>,
+    width: usize,
+    height: usize,
+    ops: Vec<(u8, f32, f32, f32, f32, u8, u8, u8, u8)>,
+) -> PyResult<Option<(usize, usize, usize, usize, Bound<'py, PyBytes>)>> {
+    if width == 0 || height == 0 {
+        return Err(PyValueError::new_err("width and height must be > 0"));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| PyValueError::new_err("image dimensions overflow"))?;
+    if pixels > MAX_PIXELS {
+        return Err(PyValueError::new_err("image exceeds 25,000,000 pixel limit"));
+    }
+    if ops.len() > MAX_OPS {
+        return Err(PyValueError::new_err("too many overlay ops (max 20,000)"));
+    }
+
+    let result = py.allow_threads(|| -> Option<(usize, usize, usize, usize, Vec<u8>)> {
+        let wi = width as i32;
+        let hi = height as i32;
+
+        // Filter valid ops and compute tight bounding box in page coordinates
+        let mut valid: Vec<(u8, i32, i32, i32, i32, [u8; 4])> = Vec::new();
+        let mut min_x = wi;
+        let mut min_y = hi;
+        let mut max_x: i32 = -1;
+        let mut max_y: i32 = -1;
+
+        for (kind, fx0, fy0, fx1, fy1, r, g, b, a) in ops {
+            if !fx0.is_finite() || !fy0.is_finite() || !fx1.is_finite() || !fy1.is_finite() {
+                continue;
+            }
+            if fx1 < fx0 || fy1 < fy0 {
+                continue;
+            }
+            let x0 = fx0 as i32;
+            let y0 = fy0 as i32;
+            let x1 = fx1 as i32;
+            let y1 = fy1 as i32;
+            let cx0 = x0.max(0);
+            let cy0 = y0.max(0);
+            let cx1 = x1.min(wi - 1);
+            let cy1 = y1.min(hi - 1);
+            if cx1 < cx0 || cy1 < cy0 {
+                continue;
+            }
+            if cx0 < min_x {
+                min_x = cx0;
+            }
+            if cy0 < min_y {
+                min_y = cy0;
+            }
+            if cx1 > max_x {
+                max_x = cx1;
+            }
+            if cy1 > max_y {
+                max_y = cy1;
+            }
+            valid.push((kind, x0, y0, x1, y1, [r, g, b, a]));
+        }
+
+        if valid.is_empty() || max_x < min_x || max_y < min_y {
+            return None;
+        }
+
+        let bx = min_x as usize;
+        let by = min_y as usize;
+        let bw = (max_x - min_x + 1) as usize;
+        let bh = (max_y - min_y + 1) as usize;
+        let row_bytes = bw * 4;
+        let mut buf = vec![0u8; bh * row_bytes];
+
+        buf.par_chunks_mut(row_bytes)
+            .enumerate()
+            .for_each(|(local_y, row)| {
+                let py_i = min_y + local_y as i32;
+                for &(kind, x0, y0, x1, y1, rgba) in &valid {
+                    if py_i < y0 || py_i > y1 {
+                        continue;
+                    }
+                    if kind == 0 {
+                        // Filled rectangle: overwrite earlier pixels (matches ImageDraw RGBA)
+                        let sx0 = x0.max(min_x);
+                        let sx1 = x1.min(max_x);
+                        if sx1 < sx0 {
+                            continue;
+                        }
+                        for px_i in sx0..=sx1 {
+                            let i = (px_i - min_x) as usize * 4;
+                            row[i..i + 4].copy_from_slice(&rgba);
+                        }
+                    } else if kind == 1 {
+                        // Filled ellipse matching Pillow integer bounds
+                        let rx = (x1 - x0) as f64 * 0.5;
+                        let ry = (y1 - y0) as f64 * 0.5;
+                        let cx = (x0 + x1) as f64 * 0.5;
+                        let cy = (y0 + y1) as f64 * 0.5;
+                        let sx0 = x0.max(min_x);
+                        let sx1 = x1.min(max_x);
+                        if sx1 < sx0 {
+                            continue;
+                        }
+                        for px_i in sx0..=sx1 {
+                            let inside = if rx <= 0.0 || ry <= 0.0 {
+                                true
+                            } else {
+                                let dx = (px_i as f64 - cx) / (rx + 0.5);
+                                let dy = (py_i as f64 - cy) / (ry + 0.5);
+                                (dx * dx + dy * dy) <= 1.0
+                            };
+                            if inside {
+                                let i = (px_i - min_x) as usize * 4;
+                                row[i..i + 4].copy_from_slice(&rgba);
+                            }
+                        }
+                    }
+                }
+            });
+
+        Some((bx, by, bw, bh, buf))
+    });
+
+    Ok(result.map(|(x, y, w, h, buf)| (x, y, w, h, PyBytes::new(py, &buf))))
+}
+
 #[pymodule]
 fn batfx_dark(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dark_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(sepia_filter, m)?)?;
+    m.add_function(wrap_pyfunction!(multiply_highlights, m)?)?;
+    m.add_function(wrap_pyfunction!(paint_overlay, m)?)?;
     Ok(())
 }

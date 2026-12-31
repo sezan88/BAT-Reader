@@ -39,6 +39,7 @@ from core.annotations import (
 )
 
 logger = logging.getLogger("pdf_studio.pdf_engine")
+PERF_ENABLED = os.environ.get("BATREADER_PERF") == "1"
 
 EMBEDDED_ANNOT_NAME = "pdf_studio_annotations.json"
 MAX_PAGE_CACHE = 5  # Current +- 2 pages
@@ -105,11 +106,15 @@ def apply_reading_mode(
         return Image.frombytes("RGB", (w_img, h_img), res)
 
     if mode == "sepia":
-        # Warm #f4ecd8 (244, 236, 216) paper tone
-        arr = np.asarray(img.convert("RGB"), dtype=np.float32)
-        tint = np.array([244.0 / 255.0, 236.0 / 255.0, 216.0 / 255.0], dtype=np.float32)
-        out = arr * tint
-        return Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+        if batfx_dark is None or not hasattr(batfx_dark, "sepia_filter"):
+            if not _BATFX_DARK_WARNED:
+                _BATFX_DARK_WARNED = True
+                logger.warning("batfx_dark module missing; returning light page")
+            return img
+        rgb_img = img.convert("RGB") if img.mode != "RGB" else img
+        w_img, h_img = rgb_img.size
+        res = batfx_dark.sepia_filter(rgb_img.tobytes(), w_img, h_img)
+        return Image.frombytes("RGB", (w_img, h_img), res)
 
     return img
 
@@ -149,7 +154,10 @@ class PDFDocumentWrapper:
                 )
             if self._doc.page_count == 0:
                 raise PDFStudioError("The PDF file contains zero pages or is corrupted.")
+            _t_h0 = time.perf_counter()
             self.file_hash: str = compute_file_hash(self.file_path)
+            if PERF_ENABLED:
+                logger.info("PERF compute_file_hash=%.1fms file=%s", (time.perf_counter() - _t_h0) * 1000.0, self.file_name)
             self._load_embedded_annotations()
             if self._annotation_load_status in ("valid", "partial"):
                 self._strip_studio_from_live_doc()
@@ -344,6 +352,7 @@ class PDFDocumentWrapper:
         self, page_num: int, zoom: float = 1.0, reading_mode: str = "dark"
     ) -> Image.Image:
         """Render page to RGB PIL Image with 5-page LRU cache and safety limits."""
+        _t_rp0 = time.perf_counter() if PERF_ENABLED else 0.0
         if not isinstance(zoom, (int, float)) or not math.isfinite(zoom) or zoom <= 0:
             raise PDFStudioError(f"Invalid zoom value: {zoom!r}")
         safe_zoom = round(max(0.25, min(4.0, float(zoom))), 4)
@@ -412,17 +421,23 @@ class PDFDocumentWrapper:
                 self._cache.move_to_end(key)
                 while len(self._cache) > MAX_PAGE_CACHE:
                     self._cache.popitem(last=False)
+            if PERF_ENABLED:
+                logger.info("PERF render_page p.%d zoom=%.2f mode=%s total=%.1fms", page_num + 1, eff_zoom, reading_mode, (time.perf_counter() - _t_rp0) * 1000.0)
             return processed
 
     def render_thumbnail(self, page_num: int, max_width: int = 136) -> Image.Image:
         """Render a lightweight thumbnail PIL Image for the sidebar."""
+        _t_th0 = time.perf_counter() if PERF_ENABLED else 0.0
         with self._lock:
             if not (0 <= page_num < self._doc.page_count):
                 raise PDFStudioError(f"Page {page_num + 1} out of range.")
             page = self._doc[page_num]
             scale = max(0.1, min(0.6, max_width / max(1.0, page.rect.width)))
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-            return Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        img = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+        if PERF_ENABLED:
+            logger.info("PERF render_thumbnail p.%d total=%.1fms", page_num + 1, (time.perf_counter() - _t_th0) * 1000.0)
+        return img
 
     # ------------------------------------------------------------------
     # Text extraction & search
@@ -435,11 +450,15 @@ class PDFDocumentWrapper:
 
     def get_word_boxes(self, page_num: int) -> List[Tuple[float, float, float, float, str]]:
         """Return list of (x0, y0, x1, y1, word) in PDF points."""
+        _t_wb0 = time.perf_counter() if PERF_ENABLED else 0.0
         with self._lock:
             if not (0 <= page_num < self._doc.page_count):
                 return []
             words = self._doc[page_num].get_text("words")
-            return [(float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4])) for w in words]
+            out = [(float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4])) for w in words]
+        if PERF_ENABLED:
+            logger.info("PERF get_word_boxes p.%d total=%.1fms count=%d", page_num + 1, (time.perf_counter() - _t_wb0) * 1000.0, len(out))
+        return out
 
     def get_text_in_rect(self, page_num: int, rect: Tuple[float, float, float, float]) -> str:
         with self._lock:
