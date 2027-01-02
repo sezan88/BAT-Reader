@@ -1,0 +1,18 @@
+[package]
+name = "alarmfx"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "alarmfx"
+path = "src/main.rs"
+
+[dependencies]
+rodio = { version = "0.19", default-features = false, features = ["symphonia-mp3", "wav"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

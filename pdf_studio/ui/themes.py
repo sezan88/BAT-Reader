@@ -38,6 +38,8 @@ COLORS: Dict[str, str] = {
     "btn_disabled": "#1b2135",
     "cyan": "#00E5FF",
     "cyan_dim": "#0A8FA3",
+    "pink": "#FF2E88",
+    "bar_track": "#0f1220",
     "tool_active": "#1f3a54",
     "tool_active_hover": "#274868",
     "tool_active_border": "#5aa9d6",

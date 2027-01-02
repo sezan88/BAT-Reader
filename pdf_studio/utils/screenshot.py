@@ -1,14 +1,46 @@
-"""Full-screen screenshot capture with 3-second countdown overlay."""
+"""Visible PDF area screenshot capture with 3-second countdown overlay."""
 
 from __future__ import annotations
 
+import ctypes
 import io
 import logging
-from typing import Callable
+import sys
+from typing import Callable, Optional, Tuple
 
 import customtkinter as ctk
+from PIL import ImageGrab
 
 logger = logging.getLogger("pdf_studio.screenshot")
+
+
+def _virtual_screen_bounds() -> Optional[Tuple[int, int, int, int]]:
+    """Return (left, top, right, bottom) of the combined virtual screen on Windows."""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.windll.user32
+        vx = int(user32.GetSystemMetrics(76))  # SM_XVIRTUALSCREEN
+        vy = int(user32.GetSystemMetrics(77))  # SM_YVIRTUALSCREEN
+        vw = int(user32.GetSystemMetrics(78))  # SM_CXVIRTUALSCREEN
+        vh = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+        if vw > 0 and vh > 0:
+            return (vx, vy, vx + vw, vy + vh)
+    except Exception:
+        pass
+    return None
+
+
+def _active_reader_canvas(parent: ctk.CTkBaseClass):
+    """Return the active ReaderPanel's canvas if available, else None."""
+    split_view = getattr(parent, "split_view", None)
+    if split_view is not None:
+        panel = getattr(split_view, "active_panel", None)
+        if panel is not None:
+            canvas = getattr(panel, "canvas", None)
+            if canvas is not None:
+                return canvas
+    return None
 
 
 def capture_screenshot_with_countdown(
@@ -17,7 +49,7 @@ def capture_screenshot_with_countdown(
     on_error: Callable[[str], None],
     seconds: int = 3,
 ) -> None:
-    """Display a floating 3-second countdown overlay, then capture screen via pyautogui."""
+    """Display a floating countdown overlay, then capture the active PDF canvas via PIL.ImageGrab."""
     overlay = ctk.CTkToplevel(parent)
     overlay.overrideredirect(True)
     overlay.attributes("-topmost", True)
@@ -66,13 +98,55 @@ def capture_screenshot_with_countdown(
             overlay.after(1000, tick)
         else:
             overlay.destroy()
-            parent.after(180, perform_capture)
+            try:
+                parent.update()
+            except Exception:
+                pass
+            parent.after(120, perform_capture)
 
     def perform_capture() -> None:
         try:
-            import pyautogui
+            try:
+                if parent.state() == "iconic":
+                    logger.warning("Screenshot skipped: window is minimized")
+                    return
+            except Exception:
+                pass
 
-            img = pyautogui.screenshot()
+            target = _active_reader_canvas(parent) or parent
+            if not target.winfo_exists():
+                logger.warning("Screenshot skipped: target canvas no longer exists")
+                return
+
+            cw = int(target.winfo_width())
+            ch = int(target.winfo_height())
+            if cw <= 0 or ch <= 0:
+                logger.warning("Screenshot skipped: target canvas has zero size (%dx%d)", cw, ch)
+                return
+
+            left = int(target.winfo_rootx())
+            top = int(target.winfo_rooty())
+            right = left + cw
+            bottom = top + ch
+
+            vbounds = _virtual_screen_bounds()
+            if vbounds is not None:
+                vx0, vy0, vx1, vy1 = vbounds
+                left = max(vx0, left)
+                top = max(vy0, top)
+                right = min(vx1, right)
+                bottom = min(vy1, bottom)
+            if right <= left or bottom <= top:
+                logger.warning(
+                    "Screenshot skipped: clamped bbox is empty (%d, %d, %d, %d)",
+                    left,
+                    top,
+                    right,
+                    bottom,
+                )
+                return
+
+            img = ImageGrab.grab(bbox=(left, top, right, bottom), all_screens=True)
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             on_captured(buf.getvalue())

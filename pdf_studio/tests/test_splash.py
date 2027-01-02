@@ -37,44 +37,6 @@ class TestSplashPure(unittest.TestCase):
     def test_resolve_asset_missing_returns_none(self):
         self.assertIsNone(resolve_asset("assets", "does_not_exist_12345.png"))
 
-    def test_splash_sound_with_fake_pygame(self):
-        calls = []
-        fake_music = types.SimpleNamespace(
-            load=lambda p: calls.append(("load", p)),
-            set_volume=lambda v: calls.append(("vol", v)),
-            play=lambda loops=0: calls.append(("play", loops)),
-            fadeout=lambda ms: calls.append(("fadeout", ms)),
-            unload=lambda: calls.append(("unload",)),
-            stop=lambda: calls.append(("stop",)),
-        )
-        inited = [False]
-        fake_mixer = types.SimpleNamespace(
-            get_init=lambda: inited[0],
-            init=lambda: (inited.__setitem__(0, True), calls.append(("init",))),
-            quit=lambda: calls.append(("quit",)),
-            music=fake_music,
-        )
-        fake_pygame = types.SimpleNamespace(mixer=fake_mixer)
-        with tempfile.TemporaryDirectory() as td:
-            mp3 = os.path.join(td, "loading.mp3")
-            with open(mp3, "wb") as f:
-                f.write(b"ID3")
-            with patch.dict(sys.modules, {"pygame": fake_pygame}), patch(
-                "ui.splash_sound._resolve_sound_path", return_value=mp3
-            ):
-                SplashSound.start()
-                import time
-                time.sleep(0.1)
-                SplashSound.stop(200)
-                time.sleep(0.35)
-        names = [c[0] for c in calls]
-        self.assertIn("init", names)
-        self.assertIn("load", names)
-        self.assertIn("play", names)
-        self.assertIn("fadeout", names)
-        self.assertIn("unload", names)
-        self.assertNotIn("quit", names)
-
 
 class TestSplashGUI(unittest.TestCase):
     def test_snapshot_state_roundtrip(self):

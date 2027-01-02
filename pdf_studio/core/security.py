@@ -18,15 +18,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import keyring
 import numpy as np
 import pymupdf
-from cryptography import x509
 from cryptography.fernet import Fernet, InvalidToken
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding, rsa
-from cryptography.hazmat.primitives.serialization import pkcs7
 from PIL import Image
-from pyasn1.codec.der import decoder as der_decoder, encoder as der_encoder
-from pyasn1.type import univ
-from pyasn1_modules import rfc5652
 from pypdf import PdfReader
 
 logger = logging.getLogger("pdf_studio.security")
@@ -201,14 +194,6 @@ class SignatureInfo:
     signer_trusted: bool = False
 
 
-_DIGEST_OID_MAP = {
-    "1.3.14.3.2.26": ("sha1", hashes.SHA1()),
-    "2.16.840.1.101.3.4.2.1": ("sha256", hashes.SHA256()),
-    "2.16.840.1.101.3.4.2.2": ("sha384", hashes.SHA384()),
-    "2.16.840.1.101.3.4.2.3": ("sha512", hashes.SHA512()),
-}
-
-
 def _parse_pdf_date(raw_date: str) -> str:
     if not raw_date:
         return "Unknown"
@@ -219,7 +204,9 @@ def _parse_pdf_date(raw_date: str) -> str:
     return raw_date
 
 
-def _x509_cn(name: x509.Name) -> str:
+def _x509_cn(name: Any) -> str:
+    from cryptography import x509
+
     try:
         attrs = name.get_attributes_for_oid(x509.oid.NameOID.COMMON_NAME)
         if attrs:
@@ -258,6 +245,20 @@ def _validate_byterange(
 
 def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
     """Scan PDF for /Sig digital signatures and verify using cryptography + CMS ASN.1."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec, padding as asym_padding, rsa
+    from cryptography.hazmat.primitives.serialization import pkcs7
+    from pyasn1.codec.der import decoder as der_decoder, encoder as der_encoder
+    from pyasn1.type import univ
+    from pyasn1_modules import rfc5652
+
+    digest_oid_map = {
+        "1.3.14.3.2.26": ("sha1", hashes.SHA1()),
+        "2.16.840.1.101.3.4.2.1": ("sha256", hashes.SHA256()),
+        "2.16.840.1.101.3.4.2.2": ("sha384", hashes.SHA384()),
+        "2.16.840.1.101.3.4.2.3": ("sha512", hashes.SHA512()),
+    }
     abs_path = os.path.abspath(file_path)
     if os.path.getsize(abs_path) > 512 * 1024 * 1024:
         raise ValueError("file too large")
@@ -342,7 +343,7 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
 
             signer_info = signer_infos[0]
             digest_oid = str(signer_info["digestAlgorithm"]["algorithm"])
-            if digest_oid not in _DIGEST_OID_MAP:
+            if digest_oid not in digest_oid_map:
                 results.append(
                     SignatureInfo(
                         field_name=fname,
@@ -360,7 +361,7 @@ def verify_pdf_signatures(file_path: str) -> List[SignatureInfo]:
                     )
                 )
                 continue
-            hash_name, hash_alg = _DIGEST_OID_MAP[digest_oid]
+            hash_name, hash_alg = digest_oid_map[digest_oid]
 
             computed_digest = hashlib.new(hash_name, signed_data_bytes).digest()
             sig_bytes = bytes(signer_info["signature"])

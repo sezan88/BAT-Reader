@@ -35,7 +35,94 @@ logger = logging.getLogger("pdf_studio.reader_panel")
 PAGE_GAP = 18
 PAGE_PAD = 24
 MAX_TK_PHOTO_CACHE = 8
+MAX_LATEST_PREVIEWS = 12
 PROFILE_ZOOM = os.environ.get("BATREADER_PROFILE_ZOOM") == "1"
+
+# Middle-button auto-scroll tuning constants
+AUTOSCROLL_SECONDS_PER_PAGE = 3.75
+AUTOSCROLL_DEADZONE_PX = 12.0
+AUTOSCROLL_MID_PX = 200.0
+AUTOSCROLL_MAX_MULT = 1.0
+AUTOSCROLL_TICK_MS = 16
+
+
+def compute_autoscroll_speed(dy_px: float, viewport_h_px: float) -> float:
+    """Return signed auto-scroll speed (px/s) for vertical distance dy_px from anchor."""
+    dist = abs(dy_px)
+    if dist <= AUTOSCROLL_DEADZONE_PX:
+        return 0.0
+    base = max(1.0, float(viewport_h_px)) / AUTOSCROLL_SECONDS_PER_PAGE
+    if dist <= AUTOSCROLL_MID_PX:
+        t = (dist - AUTOSCROLL_DEADZONE_PX) / max(1e-6, AUTOSCROLL_MID_PX - AUTOSCROLL_DEADZONE_PX)
+        mag = base * t
+    else:
+        mag = base * AUTOSCROLL_MAX_MULT
+    return mag if dy_px > 0 else -mag
+
+EDGE_HIGHLIGHT_COLORS: List[Tuple[str, str]] = [
+    ("Yellow", "#FFFF99"),
+    ("Green", "#A5D6A7"),
+    ("Blue", "#80DEEA"),
+    ("Pink", "#F48FB1"),
+]
+
+
+def merge_line_rects(
+    rects: List[Tuple[float, float, float, float]],
+) -> List[Tuple[float, float, float, float]]:
+    """Merge selected word bounding boxes on the same text line into one rect per line."""
+    if not rects:
+        return []
+    ordered = sorted(rects, key=lambda r: ((r[1] + r[3]) * 0.5, r[0]))
+    lines: List[List[Tuple[float, float, float, float]]] = []
+    for r in ordered:
+        x0, y0, x1, y1 = min(r[0], r[2]), min(r[1], r[3]), max(r[0], r[2]), max(r[1], r[3])
+        if x1 <= x0 or y1 <= y0:
+            continue
+        cy = (y0 + y1) * 0.5
+        h = y1 - y0
+        placed = False
+        for line in lines:
+            l_cy = sum((lr[1] + lr[3]) * 0.5 for lr in line) / len(line)
+            l_h = max(lr[3] - lr[1] for lr in line)
+            if abs(cy - l_cy) <= max(h, l_h) * 0.5:
+                line.append((x0, y0, x1, y1))
+                placed = True
+                break
+        if not placed:
+            lines.append([(x0, y0, x1, y1)])
+
+    merged: List[Tuple[float, float, float, float]] = []
+    for line in lines:
+        lx0 = min(r[0] for r in line)
+        ly0 = min(r[1] for r in line)
+        lx1 = max(r[2] for r in line)
+        ly1 = max(r[3] for r in line)
+        merged.append((lx0, ly0, lx1, ly1))
+    return merged
+
+
+def select_words_reading_order(
+    words: List[Tuple[float, float, float, float, str]],
+    start_pt: Tuple[float, float],
+    end_pt: Tuple[float, float],
+) -> Tuple[List[Tuple[float, float, float, float]], str]:
+    """Select words in reading order between start_pt and end_pt using PyMuPDF word ordering."""
+    if not words:
+        return ([], "")
+
+    def _dist_sq(w: Tuple[float, float, float, float, str], pt: Tuple[float, float]) -> float:
+        wx0, wy0, wx1, wy1 = w[0], w[1], w[2], w[3]
+        px, py = pt
+        dx = 0.0 if wx0 <= px <= wx1 else min(abs(px - wx0), abs(px - wx1))
+        dy = 0.0 if wy0 <= py <= wy1 else min(abs(py - wy0), abs(py - wy1))
+        return dx * dx + dy * dy
+
+    i0 = min(range(len(words)), key=lambda i: _dist_sq(words[i], start_pt))
+    i1 = min(range(len(words)), key=lambda i: _dist_sq(words[i], end_pt))
+    lo, hi = (i0, i1) if i0 <= i1 else (i1, i0)
+    chosen = words[lo : hi + 1]
+    return ([(w[0], w[1], w[2], w[3]) for w in chosen], " ".join(w[4] for w in chosen))
 
 
 class ReaderPanel(ctk.CTkFrame):
@@ -89,7 +176,7 @@ class ReaderPanel(ctk.CTkFrame):
         self.fit_width_active: bool = False
         self._page_sizes_pt: List[Tuple[float, float]] = []
         self._last_zoom_ts: float = 0.0
-        self._latest_by_page: Dict[Tuple[int, str], Tuple[int, Image.Image]] = {}
+        self._latest_by_page: OrderedDict[Tuple[int, str], Tuple[int, Image.Image]] = OrderedDict()
         self._word_boxes_cache: Dict[int, List[Tuple[float, float, float, float, str]]] = {}
 
         # Selection / Search / TTS highlight state
@@ -184,6 +271,11 @@ class ReaderPanel(ctk.CTkFrame):
         self.canvas.bind("<ButtonRelease-1>", self._on_mouse_up)
         self.canvas.bind("<Double-Button-1>", self._on_double_click)
         self.canvas.bind("<Button-3>", self._on_right_click)
+        self.canvas.bind("<Button-2>", self._on_middle_down)
+        self.canvas.bind("<B2-Motion>", self._on_middle_drag)
+        self.canvas.bind("<ButtonRelease-2>", self._on_middle_release)
+        self.canvas.bind("<Escape>", lambda _e: self._stop_autoscroll(), add="+")
+        self.canvas.bind("<FocusOut>", lambda _e: self._stop_autoscroll(), add="+")
         self.canvas.bind("<KeyPress-Delete>", lambda _e: self.delete_selected_annotation())
 
         # Context menu
@@ -251,6 +343,8 @@ class ReaderPanel(ctk.CTkFrame):
         reading_mode: str = "dark",
     ) -> None:
         self._close_inline_editor(commit=False)
+        self._hide_sel_toolbar()
+        self._stop_autoscroll()
         self.doc = doc
         self.current_page = max(0, min(page_num, (doc.page_count - 1) if doc else 0))
         self.zoom = max(0.5, min(4.0, zoom))
@@ -290,6 +384,10 @@ class ReaderPanel(ctk.CTkFrame):
             return
         target = max(0, min(page_num, self.doc.page_count - 1))
         self._close_inline_editor(commit=True)
+        self._hide_sel_toolbar()
+        if getattr(self, "_autoscroll_active", False):
+            self._stop_autoscroll()
+            return
 
         old_key = (self.current_page, int(round(self.zoom * 100)), self.reading_mode)
         old_entry = self._page_photos.get(old_key)
@@ -645,7 +743,11 @@ class ReaderPanel(ctk.CTkFrame):
         self._page_photos.move_to_end(key)
         while len(self._page_photos) > MAX_TK_PHOTO_CACHE:
             self._page_photos.popitem(last=False)
-        self._latest_by_page[(page_num, key[2])] = (key[1], img)
+        latest_key = (page_num, key[2])
+        self._latest_by_page[latest_key] = (key[1], img)
+        self._latest_by_page.move_to_end(latest_key)
+        while len(self._latest_by_page) > MAX_LATEST_PREVIEWS:
+            self._latest_by_page.popitem(last=False)
 
         if words is not None:
             self._word_boxes_cache[page_num] = words
@@ -935,8 +1037,10 @@ class ReaderPanel(ctk.CTkFrame):
             else:
                 preview_pil = None
                 if pno in fast_pages:
-                    latest = self._latest_by_page.get((pno, self.reading_mode))
+                    latest_key = (pno, self.reading_mode)
+                    latest = self._latest_by_page.get(latest_key)
                     if latest is not None:
+                        self._latest_by_page.move_to_end(latest_key)
                         preview_pil = latest[1]
                 if preview_pil is not None:
                     resample = Image.Resampling.NEAREST if skip_render else Image.Resampling.BILINEAR
@@ -1079,17 +1183,12 @@ class ReaderPanel(ctk.CTkFrame):
             return
         pno, px, py = pending
         words = self._word_boxes_cache.get(pno, [])
-        x0, y0 = min(self._drag_start_pdf[0], px), min(self._drag_start_pdf[1], py)
-        x1, y1 = max(self._drag_start_pdf[0], px), max(self._drag_start_pdf[1], py)
-        chosen_rects = []
-        chosen_words = []
-        for wx0, wy0, wx1, wy1, word in words:
-            if wx1 >= x0 and wx0 <= x1 and wy1 >= y0 and wy0 <= y1:
-                chosen_rects.append((wx0, wy0, wx1, wy1))
-                chosen_words.append(word)
+        chosen_rects, chosen_text = select_words_reading_order(
+            words, self._drag_start_pdf, (px, py)
+        )
         self._selected_word_page = pno
         self._selected_word_rects = chosen_rects
-        self._selected_text = " ".join(chosen_words)
+        self._selected_text = chosen_text
         if draw:
             self._draw_live_selection()
 
@@ -1259,6 +1358,169 @@ class ReaderPanel(ctk.CTkFrame):
         else:
             self.canvas.configure(cursor="arrow")
 
+    # ------------------------------------------------------------------
+    # Middle-Button Auto-Scroll (Microsoft Edge style)
+    # ------------------------------------------------------------------
+    def _on_middle_down(self, event: tk.Event) -> str:
+        if getattr(self, "_autoscroll_active", False):
+            self._stop_autoscroll()
+            return "break"
+        if self.doc is None:
+            return "break"
+        self.canvas.focus_set()
+        self._autoscroll_active = True
+        self._autoscroll_anchor_ev = (float(event.x), float(event.y))
+        self._autoscroll_cur_ev = (float(event.x), float(event.y))
+        self._draw_autoscroll_anchor()
+        self._autoscroll_dragged = False
+        self._autoscroll_accum_px = 0.0
+        self._autoscroll_last_ts = time.perf_counter()
+        self._draw_autoscroll_anchor("neutral")
+        self.canvas.configure(cursor="none")
+        if getattr(self, "_autoscroll_job", None) is not None:
+            try:
+                self.after_cancel(self._autoscroll_job)
+            except Exception:
+                pass
+        self._autoscroll_job = self.after(AUTOSCROLL_TICK_MS, self._autoscroll_tick)
+        return "break"
+
+    def _on_middle_drag(self, event: tk.Event) -> None:
+        if not getattr(self, "_autoscroll_active", False):
+            return
+        ax, ay = self._autoscroll_anchor_ev
+        if abs(event.x - ax) > 4 or abs(event.y - ay) > 4:
+            self._autoscroll_dragged = True
+        self._autoscroll_cur_ev = (float(event.x), float(event.y))
+        self._draw_autoscroll_anchor()
+
+    def _on_middle_release(self, _event: tk.Event) -> None:
+        if getattr(self, "_autoscroll_active", False) and getattr(self, "_autoscroll_dragged", False):
+            self._stop_autoscroll()
+
+    def _get_autoscroll_icon(self, state: str) -> ImageTk.PhotoImage:
+        cache = getattr(self, "_autoscroll_icons", None)
+        if cache is None:
+            cache = {}
+            self._autoscroll_icons = cache
+        if state in cache:
+            return cache[state]
+
+        size = 32
+        ss = 4
+        s = size * ss
+        im = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        cx = cy = s // 2
+        pad = int(2.5 * ss)
+        cyan = (0, 229, 255, 255)
+        bg = (32, 33, 36, 225)
+        d.ellipse([pad, pad, s - pad, s - pad], fill=bg, outline=cyan, width=int(1.6 * ss))
+
+        if state == "neutral":
+            r = int(2.2 * ss)
+            d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=cyan)
+            d.polygon(
+                [(cx, cy - 10 * ss), (cx - 4.5 * ss, cy - 4.5 * ss), (cx + 4.5 * ss, cy - 4.5 * ss)],
+                fill=cyan,
+            )
+            d.polygon(
+                [(cx, cy + 10 * ss), (cx - 4.5 * ss, cy + 4.5 * ss), (cx + 4.5 * ss, cy + 4.5 * ss)],
+                fill=cyan,
+            )
+        elif state == "up":
+            d.polygon(
+                [(cx, cy - 9 * ss), (cx - 7 * ss, cy + 2 * ss), (cx + 7 * ss, cy + 2 * ss)],
+                fill=cyan,
+            )
+            d.rectangle(
+                [cx - 2.6 * ss, cy + 1.5 * ss, cx + 2.6 * ss, cy + 8.5 * ss],
+                fill=cyan,
+            )
+        else:
+            d.polygon(
+                [(cx, cy + 9 * ss), (cx - 7 * ss, cy - 2 * ss), (cx + 7 * ss, cy - 2 * ss)],
+                fill=cyan,
+            )
+            d.rectangle(
+                [cx - 2.6 * ss, cy - 8.5 * ss, cx + 2.6 * ss, cy - 1.5 * ss],
+                fill=cyan,
+            )
+
+        photo = ImageTk.PhotoImage(im.resize((size, size), Image.Resampling.LANCZOS), master=self.canvas)
+        cache[state] = photo
+        return photo
+
+    def _draw_autoscroll_anchor(self, state: Optional[str] = None) -> None:
+        self.canvas.delete("autoscroll_anchor")
+        if not getattr(self, "_autoscroll_active", False):
+            return
+        if state is None:
+            state = getattr(self, "_autoscroll_state", "neutral")
+        else:
+            self._autoscroll_state = state
+        mx, my = self._autoscroll_cur_ev
+        cx = self.canvas.canvasx(mx)
+        cy = self.canvas.canvasy(my)
+        photo = self._get_autoscroll_icon(state)
+        self.canvas.create_image(cx, cy, image=photo, anchor="center", tags="autoscroll_anchor")
+        self.canvas.tag_raise("autoscroll_anchor")
+
+    def _autoscroll_tick(self) -> None:
+        self._autoscroll_job = None
+        if not getattr(self, "_autoscroll_active", False) or self.doc is None:
+            self._stop_autoscroll()
+            return
+        now = time.perf_counter()
+        dt = max(0.0, min(0.1, now - self._autoscroll_last_ts))
+        self._autoscroll_last_ts = now
+
+        # Refresh cursor position relative to canvas
+        try:
+            mx = self.canvas.winfo_pointerx() - self.canvas.winfo_rootx()
+            my = self.canvas.winfo_pointery() - self.canvas.winfo_rooty()
+            self._autoscroll_cur_ev = (float(mx), float(my))
+        except Exception:
+            pass
+
+        dy = self._autoscroll_cur_ev[1] - self._autoscroll_anchor_ev[1]
+        viewport_h = max(1.0, float(self.canvas.winfo_height()))
+        speed = compute_autoscroll_speed(dy, viewport_h)
+
+        state = "down" if speed > 0 else ("up" if speed < 0 else "neutral")
+        self.canvas.configure(cursor="none")
+
+        if speed != 0.0:
+            first, last = self.canvas.yview()
+            if (speed < 0 and first <= 0.0) or (speed > 0 and last >= 1.0):
+                self._stop_autoscroll()
+                return
+            self._autoscroll_accum_px += speed * dt
+            step = int(self._autoscroll_accum_px)
+            if step != 0:
+                self._autoscroll_accum_px -= step
+                self.canvas.yview_scroll(step, "units")
+        self._draw_autoscroll_anchor(state)
+        self._autoscroll_job = self.after(AUTOSCROLL_TICK_MS, self._autoscroll_tick)
+
+    def _stop_autoscroll(self) -> None:
+        job = getattr(self, "_autoscroll_job", None)
+        if job is not None:
+            try:
+                self.after_cancel(job)
+            except Exception:
+                pass
+            self._autoscroll_job = None
+        if getattr(self, "_autoscroll_active", False):
+            self._autoscroll_active = False
+            self._autoscroll_dragged = False
+            self._autoscroll_accum_px = 0.0
+            try:
+                self.canvas.delete("autoscroll_anchor")
+                self.apply_cursor()
+            except Exception:
+                pass
+
     def _on_mouse_down(self, event: tk.Event) -> None:
         if self.on_focus_gained:
             self.on_focus_gained(self)
@@ -1268,6 +1530,10 @@ class ReaderPanel(ctk.CTkFrame):
             return
 
         self._close_inline_editor(commit=True)
+        self._hide_sel_toolbar()
+        if getattr(self, "_autoscroll_active", False):
+            self._stop_autoscroll()
+            return
 
         pno, px, py = self._canvas_to_pdf_page(event.x, event.y)
         self._interact_page = pno
@@ -1518,6 +1784,10 @@ class ReaderPanel(ctk.CTkFrame):
                 self._flush_live_selection(draw=False)
             self.canvas.delete("sel_live")
             self.redraw_canvas()
+            if self._selected_text and self._selected_word_rects:
+                self._show_sel_toolbar()
+            else:
+                self._hide_sel_toolbar()
             return
 
         if mode in ("move_annot", "resize_annot"):
@@ -1757,6 +2027,10 @@ class ReaderPanel(ctk.CTkFrame):
 
     def _open_textbox_editor(self, tb: TextBoxAnnot, is_new: bool = False) -> None:
         self._close_inline_editor(commit=True)
+        self._hide_sel_toolbar()
+        if getattr(self, "_autoscroll_active", False):
+            self._stop_autoscroll()
+            return
         cx, cy = self._pdf_to_canvas(tb.page, tb.x, tb.y)
         paper_bg = {"dark": "#1e1e2e", "sepia": "#f4ecd8", "light": "#ffffff"}.get(
             self.reading_mode, "#1e1e2e"
@@ -1822,6 +2096,10 @@ class ReaderPanel(ctk.CTkFrame):
 
     def _open_sticky_editor(self, note: StickyNoteAnnot) -> None:
         self._close_inline_editor(commit=True)
+        self._hide_sel_toolbar()
+        if getattr(self, "_autoscroll_active", False):
+            self._stop_autoscroll()
+            return
         cx, cy = self._pdf_to_canvas(note.page, note.x, note.y)
         z = max(0.5, self.zoom)
         w_px = max(140, int(round(note.width * z)))
@@ -1931,6 +2209,147 @@ class ReaderPanel(ctk.CTkFrame):
         step = 0.1 if event.delta > 0 else -0.1
         self.set_zoom(self.zoom + step, smooth=False)
 
+    def _hide_sel_toolbar(self) -> None:
+        tb = getattr(self, "_sel_toolbar", None)
+        if tb is not None:
+            try:
+                tb.place_forget()
+                tb.destroy()
+            except Exception:
+                pass
+            self._sel_toolbar = None
+
+    def _show_sel_toolbar(self) -> None:
+        self._hide_sel_toolbar()
+        pno = self._selected_word_page
+        if pno is None or not self._selected_word_rects or not (0 <= pno < len(self._page_layouts)):
+            return
+        ox, oy, _, _ = self._page_layouts[pno]
+        sel_min_x = min(r[0] for r in self._selected_word_rects)
+        sel_min_y = min(r[1] for r in self._selected_word_rects)
+        sel_max_y = max(r[3] for r in self._selected_word_rects)
+        # Viewport coordinates relative to the canvas widget
+        sel_left_c = ox + sel_min_x * self.zoom - self.canvas.canvasx(0)
+        sel_top_c = oy + sel_min_y * self.zoom - self.canvas.canvasy(0)
+        sel_bot_c = oy + sel_max_y * self.zoom - self.canvas.canvasy(0)
+
+        tb = ctk.CTkFrame(
+            self,
+            fg_color=COLORS["panel"],
+            border_width=1,
+            border_color=COLORS["tool_active_border"],
+            corner_radius=12,
+        )
+        inner = tk.Frame(tb, bg=COLORS["panel"], highlightthickness=0, bd=0)
+        inner.pack(padx=8, pady=5)
+        for _name, hex_c in EDGE_HIGHLIGHT_COLORS:
+            sw = tk.Canvas(inner, width=18, height=18, bg=COLORS["panel"], highlightthickness=0, cursor="hand2")
+            sw.create_oval(2, 2, 16, 16, fill=hex_c, outline=COLORS["border"], width=1)
+            sw.pack(side="left", padx=2)
+            sw.bind("<Button-1>", lambda _e, col=hex_c: self.highlight_selection(color=col))
+
+        copy_btn = ctk.CTkButton(
+            inner,
+            text="Copy",
+            width=46,
+            height=22,
+            corner_radius=6,
+            fg_color=COLORS["surface"],
+            hover_color=COLORS["btn_hover"],
+            text_color=COLORS["text_primary"],
+            font=font_body(),
+            command=lambda: (self.copy_selected_text(), self._hide_sel_toolbar()),
+        )
+        copy_btn.pack(side="left", padx=(6, 0))
+
+        self.update_idletasks()
+        tb.update_idletasks()
+        tb_w = max(1, tb.winfo_reqwidth())
+        tb_h = max(1, tb.winfo_reqheight())
+        cw = max(1, self.canvas.winfo_width())
+        ch = max(1, self.canvas.winfo_height())
+        canvas_offset_x = self.canvas.winfo_rootx() - self.winfo_rootx()
+        canvas_offset_y = self.canvas.winfo_rooty() - self.winfo_rooty()
+
+        pad = 8
+        gap = 6
+        needed = tb_h + gap + pad
+        vis_top = max(0.0, min(float(ch), sel_top_c))
+        vis_bot = max(0.0, min(float(ch), sel_bot_c))
+        space_above = vis_top
+        space_below = ch - vis_bot
+        sel_center_y = 0.5 * (vis_top + vis_bot)
+        prefer_below = sel_center_y < (ch / 3.0)
+
+        if prefer_below:
+            if space_below >= needed:
+                y_c = vis_bot + gap
+            elif space_above >= needed:
+                y_c = vis_top - tb_h - gap
+            elif space_below >= space_above:
+                y_c = vis_bot + gap
+            else:
+                y_c = vis_top - tb_h - gap
+        else:
+            if space_above >= needed:
+                y_c = vis_top - tb_h - gap
+            elif space_below >= needed:
+                y_c = vis_bot + gap
+            elif space_above >= space_below:
+                y_c = vis_top - tb_h - gap
+            else:
+                y_c = vis_bot + gap
+
+        x_c = max(pad, min(max(pad, cw - tb_w - pad), sel_left_c))
+        y_c = max(pad, min(max(pad, ch - tb_h - pad), y_c))
+        # Use tk.Widget.place directly so raw pixel coords are not double-scaled by CTk DPI scaling
+        tx = int(canvas_offset_x + x_c)
+        ty = int(canvas_offset_y + y_c)
+        tk.Widget.place(tb, x=tx, y=ty)
+        tb.lift()
+        self._sel_toolbar = tb
+
+    def highlight_selection(self, color: Optional[str] = None) -> bool:
+        """Create a single HighlightAnnot from the currently selected words (merged per line)."""
+        if (
+            self.doc is None
+            or self._selected_word_page is None
+            or not self._selected_word_rects
+        ):
+            return False
+        pno = self._selected_word_page
+        merged = merge_line_rects(self._selected_word_rects)
+        if not merged:
+            return False
+        hl = HighlightAnnot(
+            page=pno,
+            rects=merged,
+            color=color or self.tool_state.highlight_color,
+            opacity=clamp_highlight_opacity(self.tool_state.highlight_opacity),
+        )
+        self.doc.annotations.add(hl)
+        self.doc.push_undo_state()
+        self._selected_word_page = None
+        self._selected_word_rects = []
+        self._selected_text = ""
+        self.canvas.delete("sel_live")
+        self._hide_sel_toolbar()
+        self.redraw_canvas()
+        if self.on_annotations_changed:
+            self.on_annotations_changed()
+        return True
+
+    def _remove_highlight_annot(self, annot_id: str, page_num: int) -> None:
+        if self.doc is None:
+            return
+        removed = self.doc.annotations.remove_by_id(annot_id)
+        if removed:
+            self.doc.invalidate_page_cache(page_num)
+            self.doc.push_undo_state()
+            self.redraw_canvas()
+            if self.on_annotations_changed:
+                self.on_annotations_changed()
+
     def copy_selected_text(self) -> bool:
         if not self._selected_text:
             return False
@@ -1942,13 +2361,26 @@ class ReaderPanel(ctk.CTkFrame):
             return False
 
     def _on_right_click(self, event: tk.Event) -> None:
+        if getattr(self, "_autoscroll_active", False):
+            self._stop_autoscroll()
+            return
         if self.doc is None:
             return
-        pno, _, _ = self._canvas_to_pdf_page(event.x, event.y)
+        pno, px, py = self._canvas_to_pdf_page(event.x, event.y)
         self._ctx_menu.delete(0, "end")
         if self._selected_text:
             self._ctx_menu.add_command(
                 label="Copy Selected Text (Ctrl+C)", command=self.copy_selected_text
+            )
+            self._ctx_menu.add_command(
+                label="Highlight",
+                command=lambda: self.highlight_selection(color="#FFFF99"),
+            )
+        hit = self.doc.annotations.find_topmost_at(pno, px, py)
+        if isinstance(hit, HighlightAnnot):
+            self._ctx_menu.add_command(
+                label="Remove Highlight",
+                command=lambda aid=hit.id, pg=pno: self._remove_highlight_annot(aid, pg),
             )
         if self.on_ai_summarize:
             label = (

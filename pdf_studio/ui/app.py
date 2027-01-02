@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import time
+
+_T0 = time.perf_counter()
+
 import io
 import logging
 import os
@@ -16,22 +20,7 @@ import customtkinter as ctk
 from PIL import Image, ImageTk
 from tkinterdnd2 import DND_FILES, TkinterDnD
 
-from core.file_manager import (
-    export_page_as_image,
-    extract_single_page,
-    get_pdf_preview_info,
-    merge_pdfs,
-    split_pdf,
-)
 from core.pdf_engine import PDFDocumentWrapper, PDFStudioError
-from core.security import (
-    METADATA_FIELDS,
-    SecretVault,
-    read_pdf_metadata,
-    scan_pdf_steganography,
-    strip_pdf_metadata,
-    verify_pdf_signatures,
-)
 from db.storage import StorageManager
 from ui.pomodoro import PomodoroController, PomodoroPopup
 from ui.recent_grid import RecentGrid
@@ -41,14 +30,10 @@ from ui.themes import COLORS, apply_global_theme, font_body, font_heading, font_
 from ui.thumbnail_panel import ThumbnailPanel
 from ui.toolbar import ToolState, Toolbar
 from ui.win_titlebar import apply_dark_titlebar
-from utils.ai_sidebar import AISidebarService
-from utils.cloud_sync import CloudSyncManager
-from utils.screenshot import capture_screenshot_with_countdown
 from utils.tracker import ReadingTracker, format_duration
-from utils.translate import translate_to_bengali_async
-from utils.tts import TTSManager
 
 logger = logging.getLogger("pdf_studio.app")
+logger.info("STARTUP: module imports finished at %.1f ms", (time.perf_counter() - _T0) * 1000.0)
 
 
 @dataclass
@@ -80,7 +65,6 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         slow_s = os.environ.get("BATREADER_DEBUG_SLOW_INIT")
         if slow_s:
             try:
-                import time
                 time.sleep(float(slow_s))
             except Exception:
                 pass
@@ -93,15 +77,20 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.configure(fg_color=COLORS["bg"])
         self._apply_app_icon()
 
-        # Core services
+        # Core services (heavy services deferred until after first <Map>)
         self.storage = StorageManager()
         _p(0.78, "Opening storage")
-        self.vault = SecretVault()
+        self.vault = None
         _p(0.82, "Preparing secure vault")
         self.tracker = ReadingTracker(self.storage)
-        self.ai_service = AISidebarService(self.vault)
-        self.cloud_sync = CloudSyncManager(self.storage, self.vault)
-        self.tts = TTSManager()
+        self.ai_service = None
+        self.cloud_sync = None
+        self._tts = None
+        self._svc = None
+        self._svc_error = None
+        self._warmup_started: bool = False
+        self._warmup_done = threading.Event()
+        self._services_wired: bool = False
         self.pomodoro = PomodoroController(self.storage)
         _p(0.87, "Starting services")
 
@@ -121,9 +110,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
 
         self._focus_mode: bool = False
         self._pomodoro_popup: Optional[PomodoroPopup] = None
-        self._sync_status_text: str = (
-            "Connected" if self.cloud_sync.is_connected() else "Not Connected"
-        )
+        self._sync_status_text: str = "Checking..."
         self._autosave_counter_sec: int = 0
         self._settings_cache: dict = self.storage.get_settings()
         self._recent_thumbs: List[ImageTk.PhotoImage] = []
@@ -144,13 +131,10 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         _p(0.98, "Almost ready")
         self.after(1000, self._tick_1s)
         self.after(250, self._pomodoro_loop)
-        self.cloud_sync.flush_offline_queue_async(
-            on_status=lambda s: self.after(0, lambda: self._set_sync_status(s))
-        )
-        self.ai_service.initialize_from_vault_async(
-            on_done=lambda _ok: self.after(0, self.right_sidebar._refresh_key_banner)
-        )
+        self.bind("<Map>", self._on_first_map, add="+")
+        self.after(8000, self._start_warmup)
         self.protocol("WM_DELETE_WINDOW", self._on_app_close)
+        logger.info("STARTUP: __init__ finished at %.1f ms", (time.perf_counter() - _T0) * 1000.0)
         if os.environ.get("BATREADER_DEBUG_LAYOUT") == "1":
             self.after(200, lambda: self.debug_dump_layout("startup"))
             self._layout_cfg_job = None
@@ -306,9 +290,9 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             "tts_play": self.tts_play_page,
             "tts_pause": self.tts_pause_resume,
             "tts_stop": self.tts_stop,
-            "tts_speed": self.tts.set_speed,
-            "tts_voice": self.tts.set_voice,
-            "tts_get_voices": self.tts.get_voices,
+            "tts_speed": lambda v: self.tts.set_speed(v),
+            "tts_voice": lambda v: self.tts.set_voice(v),
+            "tts_get_voices": lambda: self.tts.get_voices(),
             "translate_bn": self.translate_current_page,
             "toggle_ai": self.toggle_right_sidebar,
             "cloud_sync": self.sync_current_pdf,
@@ -626,6 +610,80 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         except PDFStudioError as exc:
             messagebox.showerror("Cannot Open PDF", str(exc))
 
+    @property
+    def tts(self):
+        if self._tts is None:
+            from utils.tts import TTSManager
+
+            self._tts = TTSManager()
+        return self._tts
+
+    def _on_first_map(self, event=None) -> None:
+        if event is not None and event.widget is not self:
+            return
+        if not self._warmup_started:
+            logger.info("STARTUP: first <Map> at %.1f ms", (time.perf_counter() - _T0) * 1000.0)
+            self.after(1500, self._start_warmup)
+
+    def _start_warmup(self) -> None:
+        if self._warmup_started or self._closing:
+            return
+        self._warmup_started = True
+        threading.Thread(target=self._warmup_worker, name="Warmup", daemon=True).start()
+        self.after(100, self._poll_services)
+
+    def _warmup_worker(self) -> None:
+        try:
+            from core.security import SecretVault
+            from utils.ai_sidebar import AISidebarService
+            from utils.cloud_sync import CloudSyncManager
+            import utils.translate  # noqa: F401
+            import utils.screenshot  # noqa: F401
+            import core.file_manager  # noqa: F401
+
+            vault = SecretVault()
+            ai = AISidebarService(vault)
+            cloud = CloudSyncManager(self.storage, vault)
+            self._svc = (vault, ai, cloud)
+        except Exception as exc:
+            self._svc_error = exc
+            logger.exception("Background service load failed")
+        finally:
+            self._warmup_done.set()
+
+    def _poll_services(self) -> None:
+        if self._warmup_done.is_set():
+            self._on_services_ready()
+        elif not self._closing:
+            self.after(100, self._poll_services)
+
+    def _on_services_ready(self) -> None:
+        if self._services_wired or self._closing:
+            return
+        self._services_wired = True
+        if self._svc_error is not None or self._svc is None:
+            self._sync_status_text = "Unavailable"
+            self._refresh_status_bar()
+            return
+        self.vault, self.ai_service, self.cloud_sync = self._svc
+        self.right_sidebar.set_ai_service(self.ai_service)
+        self._sync_status_text = "Connected" if self.cloud_sync.is_connected() else "Not Connected"
+        self._refresh_status_bar()
+        logger.info("STARTUP: background services ready at %.1f ms", (time.perf_counter() - _T0) * 1000.0)
+        self.cloud_sync.flush_offline_queue_async(
+            on_status=lambda s: self.after(0, lambda: self._set_sync_status(s))
+        )
+        self.ai_service.initialize_from_vault_async(
+            on_done=lambda _ok: self.after(0, self.right_sidebar._refresh_key_banner)
+        )
+
+    def _ensure_services(self) -> bool:
+        if not self._warmup_started:
+            self._start_warmup()
+        self._warmup_done.wait(timeout=30)
+        self._on_services_ready()
+        return self.ai_service is not None and self.cloud_sync is not None
+
     def _play_bats(self) -> None:
         try:
             import random
@@ -793,7 +851,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                 if not self._save_doc(tab.doc):
                     return
 
-        self.tts.stop()
+        if self._tts is not None:
+            self._tts.stop()
         self.tracker.flush()
         tab.doc.close()
         del self._tabs[tab_id]
@@ -897,7 +956,7 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
             return
         if self._save_doc(doc):
             self._rebuild_tab_bar()
-            if self.storage.get_setting("auto_sync_enabled", False) and self.cloud_sync.is_connected():
+            if self.storage.get_setting("auto_sync_enabled", False) and self.cloud_sync is not None and self.cloud_sync.is_connected():
                 self.sync_current_pdf(silent=True)
 
     def save_as_pdf(self) -> None:
@@ -1069,6 +1128,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         if not out:
             return
         try:
+            from core.file_manager import extract_single_page
+
             extract_single_page(doc.file_path, page_index, out)
             self.set_status_message(f"Extracted page {page_index + 1} to {os.path.basename(out)}.")
         except Exception as exc:
@@ -1349,6 +1410,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
     def take_screenshot_to_pdf(self) -> None:
         if self.active_doc is None:
             return
+        from utils.screenshot import capture_screenshot_with_countdown
+
         capture_screenshot_with_countdown(
             self,
             on_captured=self._insert_screenshot_bytes,
@@ -1393,7 +1456,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.set_status_message("TTS Paused" if paused else "TTS Resumed")
 
     def tts_stop(self) -> None:
-        self.tts.stop()
+        if self._tts is not None:
+            self._tts.stop()
         if self.active_doc:
             self.split_view.active_panel.highlight_tts_sentence("")
         self.set_status_message("TTS Stopped")
@@ -1405,6 +1469,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         text = panel.doc.get_page_text(panel.current_page)
         panel.show_translation_loading()
         self.set_status_message("Translating page to Bengali...")
+
+        from utils.translate import translate_to_bengali_async
 
         translate_to_bengali_async(
             text,
@@ -1424,6 +1490,11 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         self.right_sidebar.request_summary(text, is_selection)
 
     def sync_current_pdf(self, silent: bool = False) -> None:
+        if silent and self.cloud_sync is None:
+            return
+        if not silent and not self._ensure_services():
+            messagebox.showerror("Cloud Sync Unavailable", "Cloud sync service failed to initialize.")
+            return
         doc = self.active_doc
         if doc is None:
             if not silent:
@@ -1623,6 +1694,9 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
         MetadataStripDialog(self, doc.file_path)
 
     def open_settings_dialog(self) -> None:
+        if not self._ensure_services():
+            messagebox.showerror("Settings Unavailable", "Background services failed to initialize.")
+            return
         SettingsDialog(
             self,
             storage=self.storage,
@@ -1672,7 +1746,8 @@ class PDFStudioApp(ctk.CTk, TkinterDnD.DnDWrapper):
                     return
 
         self._closing = True
-        self.tts.stop()
+        if self._tts is not None:
+            self._tts.stop()
         self.tracker.flush()
         for tab in self._tabs.values():
             tab.doc.close()
@@ -1749,6 +1824,8 @@ class MergePDFDialog(_BaseModal):
         )
         for p in paths:
             try:
+                from core.file_manager import get_pdf_preview_info
+
                 count, thumb = get_pdf_preview_info(p, thumb_width=46)
                 self._items.append({"path": p, "pages": count, "thumb": thumb})
             except Exception as exc:
@@ -1845,6 +1922,8 @@ class MergePDFDialog(_BaseModal):
 
         def worker() -> None:
             try:
+                from core.file_manager import merge_pdfs
+
                 res = merge_pdfs(
                     paths,
                     out,
@@ -1973,6 +2052,8 @@ class SplitPDFDialog(_BaseModal):
 
         def worker() -> None:
             try:
+                from core.file_manager import split_pdf
+
                 files = split_pdf(
                     self.doc.file_path,
                     ranges,
@@ -2052,6 +2133,8 @@ class ExportImageDialog(_BaseModal):
 
         def worker() -> None:
             try:
+                from core.file_manager import export_page_as_image
+
                 path = export_page_as_image(
                     self.doc,
                     self.page_num,
@@ -2128,6 +2211,8 @@ class SignatureVerifyDialog(_BaseModal):
 
     def _run(self, file_path: str) -> None:
         try:
+            from core.security import verify_pdf_signatures
+
             sigs = verify_pdf_signatures(file_path)
             self.after(0, lambda: self._render(sigs))
         except Exception as exc:
@@ -2215,6 +2300,8 @@ class StegoScanDialog(_BaseModal):
 
         def worker() -> None:
             try:
+                from core.security import scan_pdf_steganography
+
                 report = scan_pdf_steganography(
                     file_path,
                     progress_cb=lambda p, m: self.after(0, lambda: self._progress(p, m)),
@@ -2273,6 +2360,8 @@ class MetadataStripDialog(_BaseModal):
         super().__init__(parent, "Metadata Stripper", 560, 500)
         self.file_path = file_path
         try:
+            from core.security import read_pdf_metadata
+
             meta = read_pdf_metadata(file_path)
         except Exception as exc:
             messagebox.showerror("Metadata Error", f"Could not read metadata: {exc}", parent=parent)
@@ -2301,6 +2390,8 @@ class MetadataStripDialog(_BaseModal):
         scroll.pack(fill="both", expand=True, padx=18, pady=6)
 
         self._vars: Dict[str, ctk.BooleanVar] = {}
+        from core.security import METADATA_FIELDS
+
         fields = list(METADATA_FIELDS) + [
             ("xmp", "Embedded XMP XML"),
             ("custom", "Custom Info keys"),
@@ -2351,6 +2442,8 @@ class MetadataStripDialog(_BaseModal):
             return
         fields = None if strip_all else [k for k, v in self._vars.items() if v.get()]
         try:
+            from core.security import strip_pdf_metadata
+
             saved = strip_pdf_metadata(self.file_path, out, fields_to_strip=fields)
             messagebox.showinfo("Metadata Stripped", f"Clean copy saved to:\n{saved}")
             self.destroy()

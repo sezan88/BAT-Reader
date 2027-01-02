@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import tkinter as tk
-from typing import Callable, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import customtkinter as ctk
 
 from core.annotations import StickyNoteAnnot, TextBoxAnnot
 from core.pdf_engine import PDFDocumentWrapper
 from ui.themes import COLORS, CTkTooltip, font_body, font_label
-from utils.ai_sidebar import AISidebarService
+
+if TYPE_CHECKING:
+    from utils.ai_sidebar import AISidebarService
 
 
 class RightSidebar(ctk.CTkFrame):
@@ -21,7 +23,7 @@ class RightSidebar(ctk.CTkFrame):
     def __init__(
         self,
         master: tk.Widget,
-        ai_service: AISidebarService,
+        ai_service: Optional[AISidebarService],
         get_page_text_cb: Callable[[], str],
         on_jump_to_page: Callable[[int], None],
         on_open_settings: Callable[[], None],
@@ -293,7 +295,27 @@ class RightSidebar(ctk.CTkFrame):
         )
         self.send_btn.pack(side="right")
 
+    def set_ai_service(self, svc: Optional[AISidebarService]) -> None:
+        self.ai_service = svc
+        self._refresh_key_banner()
+
+    def _ai_loading_notice(self) -> bool:
+        if self.ai_service is None:
+            self.set_open(True)
+            self.switch_tab("ai")
+            self._append_bubble(
+                "Gemini AI",
+                "AI is still loading, please try again in a moment.",
+                is_user=False,
+            )
+            return True
+        return False
+
     def _refresh_key_banner(self) -> None:
+        if self.ai_service is None:
+            self.key_banner_lbl.configure(text="AI is loading...")
+            self.key_banner.pack(fill="x", padx=8, pady=(8, 0))
+            return
         if self.ai_service.is_ready():
             self.key_banner.pack_forget()
         else:
@@ -312,6 +334,8 @@ class RightSidebar(ctk.CTkFrame):
         self.request_summary(text, is_selection=False)
 
     def _quick_explain_selection(self) -> None:
+        if self._ai_loading_notice():
+            return
         sel = self.get_selected_text_cb() if self.get_selected_text_cb else ""
         text = sel.strip() or self.get_page_text_cb()
         self.set_open(True)
@@ -325,6 +349,8 @@ class RightSidebar(ctk.CTkFrame):
         )
 
     def _quick_translate_bn(self) -> None:
+        if self._ai_loading_notice():
+            return
         text = self.get_page_text_cb()
         self.set_open(True)
         self.switch_tab("ai")
@@ -346,6 +372,8 @@ class RightSidebar(ctk.CTkFrame):
         prompt = self.prompt_box.get("1.0", "end").strip()
         if not prompt:
             return
+        if self._ai_loading_notice():
+            return
         self.prompt_box.delete("1.0", "end")
         self._append_bubble("You", prompt, is_user=True)
 
@@ -362,6 +390,8 @@ class RightSidebar(ctk.CTkFrame):
 
     def request_summary(self, text: str, is_selection: bool) -> None:
         """Triggered by right-click 'Summarize with AI'."""
+        if self._ai_loading_notice():
+            return
         self.set_open(True)
         self.switch_tab("ai")
         label = "Summarize selected text" if is_selection else "Summarize current page"
