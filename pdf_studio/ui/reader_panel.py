@@ -2238,7 +2238,7 @@ class ReaderPanel(ctk.CTkFrame):
             fg_color=COLORS["panel"],
             border_width=1,
             border_color=COLORS["tool_active_border"],
-            corner_radius=12,
+            corner_radius=0,
         )
         inner = tk.Frame(tb, bg=COLORS["panel"], highlightthickness=0, bd=0)
         inner.pack(padx=8, pady=5)

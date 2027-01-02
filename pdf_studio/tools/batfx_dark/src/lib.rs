@@ -1,6 +1,6 @@
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyByteArray, PyBytes};
 use rayon::prelude::*;
 
 const MAX_PIXELS: usize = 25_000_000;
@@ -247,6 +247,113 @@ fn sepia_filter<'py>(
 
 const MAX_OPS: usize = 20_000;
 
+fn blend_groups_inplace(
+    out: &mut [u8],
+    width: usize,
+    height: usize,
+    groups: &[(Vec<(i32, i32, i32, i32)>, (u8, u8, u8), f32)],
+) {
+    let row_bytes = width * 3;
+    let wi = width as i32;
+    let hi = height as i32;
+
+    for (rects, (sr, sg, sb), opacity) in groups {
+        let op = if opacity.is_finite() {
+            opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if op <= 0.0 {
+            continue;
+        }
+        let sr_u = *sr as u32;
+        let sg_u = *sg as u32;
+        let sb_u = *sb as u32;
+
+        for &(rx0, ry0, rx1, ry1) in rects {
+            let x0 = rx0.min(rx1).max(0).min(wi) as usize;
+            let y0 = ry0.min(ry1).max(0).min(hi) as usize;
+            let x1 = rx0.max(rx1).max(0).min(wi) as usize;
+            let y1 = ry0.max(ry1).max(0).min(hi) as usize;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+
+            let slice_start = y0 * row_bytes;
+            let slice_end = y1 * row_bytes;
+            out[slice_start..slice_end]
+                .par_chunks_mut(row_bytes)
+                .for_each(|row| {
+                    for x in x0..x1 {
+                        let i = x * 3;
+                        let cr = row[i];
+                        let cg = row[i + 1];
+                        let cb = row[i + 2];
+                        let mr = ((cr as u32 * sr_u) / 255) as u8;
+                        let mg = ((cg as u32 * sg_u) / 255) as u8;
+                        let mb = ((cb as u32 * sb_u) / 255) as u8;
+                        if op >= 1.0 {
+                            row[i] = mr;
+                            row[i + 1] = mg;
+                            row[i + 2] = mb;
+                        } else {
+                            row[i] = (cr as f32 + op * (mr as f32 - cr as f32)) as u8;
+                            row[i + 1] = (cg as f32 + op * (mg as f32 - cg as f32)) as u8;
+                            row[i + 2] = (cb as f32 + op * (mb as f32 - cb as f32)) as u8;
+                        }
+                    }
+                });
+        }
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (rgb, width, height, groups))]
+fn multiply_highlights_inplace(
+    py: Python<'_>,
+    rgb: &Bound<'_, PyByteArray>,
+    width: usize,
+    height: usize,
+    groups: Vec<(Vec<(i32, i32, i32, i32)>, (u8, u8, u8), f32)>,
+) -> PyResult<()> {
+    if width == 0 || height == 0 {
+        return Err(PyValueError::new_err("width and height must be > 0"));
+    }
+    let pixels = width
+        .checked_mul(height)
+        .ok_or_else(|| PyValueError::new_err("image dimensions overflow"))?;
+    if pixels > MAX_PIXELS {
+        return Err(PyValueError::new_err("image exceeds 25,000,000 pixel limit"));
+    }
+    let expected = pixels
+        .checked_mul(3)
+        .ok_or_else(|| PyValueError::new_err("image buffer size overflow"))?;
+    if rgb.len() != expected {
+        return Err(PyValueError::new_err(format!(
+            "expected {} bytes, got {}",
+            expected,
+            rgb.len()
+        )));
+    }
+    let mut total_rects: usize = 0;
+    for (rects, _, _) in &groups {
+        total_rects = total_rects
+            .checked_add(rects.len())
+            .ok_or_else(|| PyValueError::new_err("rect count overflow"))?;
+        if total_rects > MAX_OPS {
+            return Err(PyValueError::new_err("too many highlight rects (max 20,000)"));
+        }
+    }
+
+    // SAFETY: GIL is held when obtaining the slice and released only while no Python
+    // code can access or resize `rgb` inside `allow_threads`.
+    let buf: &mut [u8] = unsafe { rgb.as_bytes_mut() };
+    py.allow_threads(|| {
+        blend_groups_inplace(buf, width, height, &groups);
+    });
+    Ok(())
+}
+
 #[pyfunction]
 #[pyo3(signature = (rgb, width, height, groups))]
 fn multiply_highlights<'py>(
@@ -287,59 +394,7 @@ fn multiply_highlights<'py>(
 
     let out = py.allow_threads(|| -> Vec<u8> {
         let mut out = rgb.to_vec();
-        let row_bytes = width * 3;
-        let wi = width as i32;
-        let hi = height as i32;
-
-        for (rects, (sr, sg, sb), opacity) in groups {
-            let op = if opacity.is_finite() {
-                opacity.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            if op <= 0.0 {
-                continue;
-            }
-            let sr_u = sr as u32;
-            let sg_u = sg as u32;
-            let sb_u = sb as u32;
-
-            for (rx0, ry0, rx1, ry1) in rects {
-                let x0 = rx0.min(rx1).max(0).min(wi) as usize;
-                let y0 = ry0.min(ry1).max(0).min(hi) as usize;
-                let x1 = rx0.max(rx1).max(0).min(wi) as usize;
-                let y1 = ry0.max(ry1).max(0).min(hi) as usize;
-                if x1 <= x0 || y1 <= y0 {
-                    continue;
-                }
-
-                let slice_start = y0 * row_bytes;
-                let slice_end = y1 * row_bytes;
-                out[slice_start..slice_end]
-                    .par_chunks_mut(row_bytes)
-                    .for_each(|row| {
-                        for x in x0..x1 {
-                            let i = x * 3;
-                            let cr = row[i];
-                            let cg = row[i + 1];
-                            let cb = row[i + 2];
-                            let mr = ((cr as u32 * sr_u) / 255) as u8;
-                            let mg = ((cg as u32 * sg_u) / 255) as u8;
-                            let mb = ((cb as u32 * sb_u) / 255) as u8;
-                            if op >= 1.0 {
-                                row[i] = mr;
-                                row[i + 1] = mg;
-                                row[i + 2] = mb;
-                            } else {
-                                row[i] = (cr as f32 + op * (mr as f32 - cr as f32)) as u8;
-                                row[i + 1] = (cg as f32 + op * (mg as f32 - cg as f32)) as u8;
-                                row[i + 2] = (cb as f32 + op * (mb as f32 - cb as f32)) as u8;
-                            }
-                        }
-                    });
-            }
-        }
-
+        blend_groups_inplace(&mut out, width, height, &groups);
         out
     });
 
@@ -480,6 +535,7 @@ fn batfx_dark(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(dark_filter, m)?)?;
     m.add_function(wrap_pyfunction!(sepia_filter, m)?)?;
     m.add_function(wrap_pyfunction!(multiply_highlights, m)?)?;
+    m.add_function(wrap_pyfunction!(multiply_highlights_inplace, m)?)?;
     m.add_function(wrap_pyfunction!(paint_overlay, m)?)?;
     Ok(())
 }

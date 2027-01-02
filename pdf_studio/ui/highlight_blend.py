@@ -29,7 +29,10 @@ def apply_highlights_multiply(
 ) -> None:
     """Apply multiple highlight annotation groups in-place on an RGB PIL image using Rust."""
     global _WARNED_MISSING
-    if batfx_dark is None or not hasattr(batfx_dark, "multiply_highlights"):
+    if batfx_dark is None or (
+        not hasattr(batfx_dark, "multiply_highlights_inplace")
+        and not hasattr(batfx_dark, "multiply_highlights")
+    ):
         if not _WARNED_MISSING:
             _WARNED_MISSING = True
             logger.warning("batfx_dark.multiply_highlights missing; skipping multiply blend")
@@ -40,48 +43,41 @@ def apply_highlights_multiply(
         return
 
     rust_groups: List[Tuple[List[Tuple[int, int, int, int]], Tuple[int, int, int], float]] = []
-    min_x, min_y = w, h
-    max_x, max_y = 0, 0
-
     for rects_px, color_hex, opacity in groups:
         op = max(0.0, min(1.0, float(opacity)))
         if op <= 0.0:
             continue
         rgb = _parse_hex_rgb(color_hex)
-        clamped_rects: List[Tuple[int, int, int, int]] = []
-        for r in rects_px:
-            x0 = max(0, min(w, int(round(min(r[0], r[2])))))
-            y0 = max(0, min(h, int(round(min(r[1], r[3])))))
-            x1 = max(0, min(w, int(round(max(r[0], r[2])))))
-            y1 = max(0, min(h, int(round(max(r[1], r[3])))))
-            if x1 <= x0 or y1 <= y0:
-                continue
-            clamped_rects.append((x0, y0, x1, y1))
-            if x0 < min_x:
-                min_x = x0
-            if y0 < min_y:
-                min_y = y0
-            if x1 > max_x:
-                max_x = x1
-            if y1 > max_y:
-                max_y = y1
-        if clamped_rects:
-            rust_groups.append((clamped_rects, rgb, op))
+        raw_rects = [
+            (
+                int(round(min(r[0], r[2]))),
+                int(round(min(r[1], r[3]))),
+                int(round(max(r[0], r[2]))),
+                int(round(max(r[1], r[3]))),
+            )
+            for r in rects_px
+        ]
+        if raw_rects:
+            rust_groups.append((raw_rects, rgb, op))
 
-    if not rust_groups or max_x <= min_x or max_y <= min_y:
+    if not rust_groups:
         return
 
-    # Crop to tight bounding box around all rects so Rust only touches that region
-    local_groups = [
-        ([(x0 - min_x, y0 - min_y, x1 - min_x, y1 - min_y) for (x0, y0, x1, y1) in rects], rgb, op)
-        for rects, rgb, op in rust_groups
-    ]
-    region = page_img.crop((min_x, min_y, max_x, max_y))
-    if region.mode != "RGB":
-        region = region.convert("RGB")
-    rw, rh = region.size
-    res = batfx_dark.multiply_highlights(region.tobytes(), rw, rh, local_groups)
-    page_img.paste(Image.frombytes("RGB", (rw, rh), res), (min_x, min_y))
+    rgb_img = page_img if page_img.mode == "RGB" else page_img.convert("RGB")
+    if hasattr(batfx_dark, "multiply_highlights_inplace"):
+        # Single mutable buffer reused in-place by Rust (no crop/paste/to_vec allocations)
+        buf = bytearray(rgb_img.tobytes())
+        batfx_dark.multiply_highlights_inplace(buf, w, h, rust_groups)
+        if page_img.mode == "RGB":
+            page_img.frombytes(buf)
+        else:
+            page_img.paste(Image.frombytes("RGB", (w, h), buf))
+    else:
+        res = batfx_dark.multiply_highlights(rgb_img.tobytes(), w, h, rust_groups)
+        if page_img.mode == "RGB":
+            page_img.frombytes(res)
+        else:
+            page_img.paste(Image.frombytes("RGB", (w, h), res))
 
 
 def apply_highlight_multiply(
